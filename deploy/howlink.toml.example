@@ -1,0 +1,157 @@
+# HOWLINK Example Configuration
+# Copy to /etc/howlink/howlink.toml (or ./howlink.toml) and update station,
+# audio devices, and serial/CAT settings before enabling transmit links.
+
+data_dir = "/var/lib/howlink"
+db_path = "/var/lib/howlink/howlink.db"
+log_level = "INFO"
+sandbox = false
+
+[station]
+# Replace N0CALL with your assigned amateur radio callsign before transmitting.
+callsign = "N0CALL"
+ssid = 10
+grid = "FN31pr"
+beacon_comment = "HOWLINK field node"
+licensed = false
+
+[web]
+# Keep bound to localhost unless behind an authenticated reverse proxy or SSH tunnel.
+host = "127.0.0.1"
+port = 8080
+debug = false
+
+# ---------------------------------------------------------------------------
+# Radio / Audio Interfaces
+# External CAT/PTT endpoints and device paths are config/CLI-only.
+# ---------------------------------------------------------------------------
+[rigs.rig0]
+name = "Primary VHF/HF Transceiver"
+# Recommended: share CAT/PTT via Hamlib rigctld so multiple apps do not contend
+# for the serial port. Alternatives: "serial", "vox", "none".
+cat_backend = "rigctld"
+rigctld_host = "127.0.0.1"
+rigctld_port = 4532
+ptt_mode = "rigctld"
+serial_port = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller-if00-port0"
+baud_rate = 38400
+# Direct ALSA device names (avoid PulseAudio/PipeWire user sessions on headless Pi).
+audio_in = "plughw:CARD=Device,DEV=0"
+audio_out = "plughw:CARD=Device,DEV=0"
+sample_rate = 48000
+tx_delay_ms = 150
+tx_tail_ms = 50
+enabled = true
+
+# ---------------------------------------------------------------------------
+# Operating Presets
+# ---------------------------------------------------------------------------
+[presets.2m_crowcall]
+name = "2m Crowcall"
+adapter = "crowcall"
+rig = "rig0"
+frequency_hz = 145050000
+mode = "FM"
+description = "2m VHF Crowcall OFDM voice/data channel"
+
+[presets.2m_aprs]
+name = "2m APRS"
+adapter = "aprs"
+rig = "rig0"
+frequency_hz = 144390000
+mode = "PKTFM"
+description = "North America 2m APRS 1200 baud AFSK"
+
+[presets.40m_psk31]
+name = "40m PSK31"
+adapter = "fldigi"
+rig = "rig0"
+frequency_hz = 7070000
+mode = "USB"
+description = "40m PSK31 calling frequency"
+
+[presets.40m_js8]
+name = "40m JS8"
+adapter = "js8call"
+rig = "rig0"
+frequency_hz = 7078000
+mode = "USB"
+description = "40m JS8Call standard sub-band"
+
+[presets.20m_sstv]
+name = "20m SSTV"
+adapter = "sstv"
+rig = "rig0"
+frequency_hz = 14230000
+mode = "USB"
+description = "20m analog SSTV calling frequency"
+
+# ---------------------------------------------------------------------------
+# Protocol / Modem Links
+# External daemon URLs, hosts, ports, and commands are config/CLI-only.
+# ---------------------------------------------------------------------------
+[links.crowcall_2m]
+adapter = "crowcall"
+rig = "rig0"
+preset = "2m_crowcall"
+enabled = true
+auto_start = false
+
+[links.aprs_2m]
+adapter = "aprs"
+rig = "rig0"
+preset = "2m_aprs"
+enabled = false
+auto_start = false
+daemon_host = "127.0.0.1"
+daemon_port = 8001
+
+[links.psk31_40m]
+adapter = "fldigi"
+rig = "rig0"
+preset = "40m_psk31"
+enabled = false
+auto_start = false
+
+[links.js8_40m]
+adapter = "js8call"
+rig = "rig0"
+preset = "40m_js8"
+enabled = false
+auto_start = false
+daemon_host = "127.0.0.1"
+daemon_port = 2442
+
+[links.sstv_20m]
+adapter = "sstv"
+rig = "rig0"
+preset = "20m_sstv"
+enabled = false
+auto_start = false
+
+[links.reticulum_local]
+adapter = "lxmf"
+enabled = false
+auto_start = false
+
+[links.meshtastic_usb]
+adapter = "meshtastic"
+enabled = false
+auto_start = false
+
+# ---------------------------------------------------------------------------
+# Cross-Link Relay Policy (Disabled by Default)
+# Amateur radio regulations (e.g. FCC Part 97.113 / ITU) prohibit encrypted or
+# obscured messages on amateur frequencies. Keep allow_encrypted_to_amateur = false.
+# ---------------------------------------------------------------------------
+[relay]
+enabled = false
+allow_encrypted_to_amateur = false
+
+[[relay.rules]]
+name = "mesh_to_aprs_template"
+source = "meshtastic_usb"
+target = "aprs_2m"
+enabled = false
+require_callsign = true
+strip_encryption = false

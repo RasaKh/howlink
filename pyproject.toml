@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "howlink"
+version = "0.1.0"
+description = "Unified amateur radio and off-grid communications workbench"
+requires-python = ">=3.12"
+dependencies = [
+    "flask>=3.1",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+image = [
+    "Pillow>=10.0",
+]
+audio = [
+    "sounddevice>=0.5",
+    "pyserial>=3.5",
+]
+reticulum = [
+    "rns>=0.8",
+    "lxmf>=0.5",
+]
+meshtastic = [
+    "meshtastic>=2.5",
+]
+dev = [
+    "pytest>=8.0",
+]
+all = [
+    "Pillow>=10.0",
+    "sounddevice>=0.5",
+    "pyserial>=3.5",
+    "rns>=0.8",
+    "lxmf>=0.5",
+    "meshtastic>=2.5",
+]
+
+[project.scripts]
+howlink = "howlink.cli:main"
+
+[project.entry-points."howlink.adapters"]
+crowcall = "howlink.adapters.crowcall:CrowCallAdapter"
+aprs = "howlink.adapters.aprs:AprsAdapter"
+fldigi = "howlink.adapters.fldigi:FldigiAdapter"
+js8call = "howlink.adapters.js8call:Js8CallAdapter"
+sstv = "howlink.adapters.sstv:SstvAdapter"
+lxmf = "howlink.adapters.reticulum:ReticulumAdapter"
+meshtastic = "howlink.adapters.meshtastic:MeshtasticAdapter"
+pipe = "howlink.adapters.pipe:PipeAdapter"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["howlink*"]
+
+[tool.setuptools.package-data]
+howlink = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

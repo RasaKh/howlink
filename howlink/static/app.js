@@ -1,0 +1,3208 @@
+"use strict";
+
+(function () {
+  const THEMES = [
+    { id: "dusk", label: "Theme: Dusk" },
+    { id: "daylight", label: "Theme: Daylight" },
+    { id: "night", label: "Theme: Night Red" },
+  ];
+  const THEME_STORAGE_KEY = "howlink.theme";
+  const ALL_KINDS = ["text", "image", "file", "position", "voice"];
+  const textEncoder = new TextEncoder();
+
+  const state = {
+    station: { callsign: "N0CALL", ssid: 0, grid: "", latitude: null, longitude: null },
+    sandbox: false,
+    impairments: { snr_db: 20, fade_depth_db: 0, fade_hz: 0, drop_pct: 0 },
+    profiles: [],
+    rigs: {},
+    links: [],
+    linksById: new Map(),
+    contacts: [],
+    contactsById: new Map(),
+    envelopes: [],
+    envelopesById: new Map(),
+    peers: [],
+    relayAudit: [],
+    scope: "all",
+    filterLinkId: null,
+    filterContactId: null,
+    searchQuery: "",
+    composerKind: "text",
+    composerImageFile: null,
+    composerFile: null,
+    composerVoiceBlob: null,
+    composerVoiceFilename: "",
+    composerVoiceDurationS: null,
+    forwardingEnvelopeId: null,
+    sseConnected: false,
+    authRequired: false,
+    waterfallHasData: false,
+    selectedRadarTargetKey: null,
+  };
+
+  // Active live SSTV RX frames keyed by `${link_id}:${frame_id}`
+  const liveSstvFrames = new Map();
+  let waterfallLut = null;
+  let eventSource = null;
+  let sseReconnectTimer = null;
+  let sseHasOpenedOnce = false;
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let recChunks = [];
+  let recStartTs = 0;
+
+  // ---------------------------------------------------------------------------
+  // Safe DOM helpers (zero HTML-string injection)
+  // ---------------------------------------------------------------------------
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function clearNode(node) {
+    if (node) {
+      node.replaceChildren();
+    }
+  }
+
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [key, val] of Object.entries(props)) {
+        if (val === undefined || val === null) continue;
+        if (key === "className") {
+          node.className = val;
+        } else if (key === "textContent") {
+          node.textContent = String(val);
+        } else if (key === "hidden") {
+          node.hidden = Boolean(val);
+        } else if (key === "disabled") {
+          node.disabled = Boolean(val);
+        } else if (key === "checked") {
+          node.checked = Boolean(val);
+        } else if (key === "value") {
+          node.value = String(val);
+        } else if (key === "dataset" && typeof val === "object") {
+          for (const [dk, dv] of Object.entries(val)) {
+            node.dataset[dk] = String(dv);
+          }
+        } else if (key === "on" && typeof val === "object") {
+          for (const [ev, handler] of Object.entries(val)) {
+            node.addEventListener(ev, handler);
+          }
+        } else {
+          node.setAttribute(key, String(val));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function svgEl(tag, attrs, ...children) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      for (const [key, val] of Object.entries(attrs)) {
+        if (val === undefined || val === null) continue;
+        if (key === "className") {
+          node.setAttribute("class", String(val));
+        } else if (key === "textContent") {
+          node.textContent = String(val);
+        } else if (key === "on" && typeof val === "object") {
+          for (const [ev, handler] of Object.entries(val)) {
+            node.addEventListener(ev, handler);
+          }
+        } else {
+          node.setAttribute(key, String(val));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Formatting & Radio Math Helpers
+  // ---------------------------------------------------------------------------
+  function utf8ByteLength(str) {
+    return textEncoder.encode(str || "").length;
+  }
+
+  function formatFreqHz(hz) {
+    const n = Number(hz);
+    if (!Number.isFinite(n) || n <= 0) return "---.--- MHz";
+    const mhz = n / 1e6;
+    return `${mhz.toFixed(6).replace(/0+$/, "").replace(/\.$/, ".0")} MHz`;
+  }
+
+  function parseFreqInput(raw) {
+    const s = String(raw || "").trim().toLowerCase().replace(/\s+/g, "");
+    if (!s) return null;
+    if (s.endsWith("mhz") || s.endsWith("m")) {
+      const num = parseFloat(s.replace(/(mhz|m)$/, ""));
+      return Number.isFinite(num) && num > 0 ? Math.round(num * 1e6) : null;
+    }
+    if (s.endsWith("khz") || s.endsWith("k")) {
+      const num = parseFloat(s.replace(/(khz|k)$/, ""));
+      return Number.isFinite(num) && num > 0 ? Math.round(num * 1e3) : null;
+    }
+    if (s.endsWith("hz")) {
+      const num = parseFloat(s.replace(/hz$/, ""));
+      return Number.isFinite(num) && num > 0 ? Math.round(num) : null;
+    }
+    const num = parseFloat(s);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    if (s.includes(".") || num < 1000) {
+      return Math.round(num * 1e6);
+    }
+    return Math.round(num);
+  }
+
+  function formatTime(ts) {
+    const d = new Date((Number(ts) || 0) * 1000);
+    if (Number.isNaN(d.getTime())) return "--:--:--";
+    return d.toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function formatBytes(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return "";
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function toMaidenhead6(lat, lon) {
+    const la = Number(lat);
+    const lo = Number(lon);
+    if (!Number.isFinite(la) || !Number.isFinite(lo)) return "------";
+    if (la < -90 || la > 90 || lo < -180 || lo > 180) return "------";
+
+    const adjLon = Math.min(359.999999, Math.max(0, lo + 180));
+    const adjLat = Math.min(179.999999, Math.max(0, la + 90));
+
+    const fLon = Math.floor(adjLon / 20);
+    const fLat = Math.floor(adjLat / 10);
+    const sLon = Math.floor((adjLon % 20) / 2);
+    const sLat = Math.floor(adjLat % 10);
+    const subLon = Math.floor((adjLon % 2) * 12);
+    const subLat = Math.floor((adjLat % 1) * 24);
+
+    const A = "A".charCodeAt(0);
+    const a = "a".charCodeAt(0);
+    return (
+      String.fromCharCode(A + fLon) +
+      String.fromCharCode(A + fLat) +
+      String(sLon) +
+      String(sLat) +
+      String.fromCharCode(a + subLon) +
+      String.fromCharCode(a + subLat)
+    );
+  }
+
+  function extractPosition(env) {
+    const rf = env.rf_meta || {};
+    const raw = env.raw_meta || {};
+    const nested = raw.position || {};
+    const lat = rf.lat ?? raw.lat ?? nested.lat;
+    const lon = rf.lon ?? raw.lon ?? nested.lon;
+    const alt = rf.alt_m ?? raw.alt_m ?? nested.alt_m ?? rf.alt ?? raw.alt;
+    if (lat === undefined || lat === null || lon === undefined || lon === null) {
+      return null;
+    }
+    const la = Number(lat);
+    const lo = Number(lon);
+    if (!Number.isFinite(la) || !Number.isFinite(lo)) return null;
+    return {
+      lat: la,
+      lon: lo,
+      alt_m: alt !== undefined && alt !== null && Number.isFinite(Number(alt)) ? Number(alt) : null,
+    };
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const R = 6371.0088;
+    const toRad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * toRad;
+    const dLon = (lon2 - lon1) * toRad;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * toRad) *
+        Math.cos(lat2 * toRad) *
+        Math.sin(dLon / 2) *
+        Math.sin(dLon / 2);
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function initialBearingDeg(lat1, lon1, lat2, lon2) {
+    const toRad = Math.PI / 180;
+    const p1 = lat1 * toRad;
+    const p2 = lat2 * toRad;
+    const dLon = (lon2 - lon1) * toRad;
+    const y = Math.sin(dLon) * Math.cos(p2);
+    const x =
+      Math.cos(p1) * Math.sin(p2) -
+      Math.sin(p1) * Math.cos(p2) * Math.cos(dLon);
+    return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  }
+
+  function bearingToCompass(deg) {
+    const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    const idx = Math.round(((Number(deg) % 360) + 360) % 360 / 45) % 8;
+    return dirs[idx];
+  }
+
+  function niceRadarScaleKm(maxDistKm) {
+    const target = Math.max(1, Number(maxDistKm) * 1.15);
+    const steps = [1.5, 3, 6, 9, 12, 15, 30, 45, 60, 90, 150, 300, 450, 600, 900, 1500, 3000, 6000, 15000, 21000];
+    for (const s of steps) {
+      if (target <= s) return s;
+    }
+    return Math.ceil(target / 3000) * 3000;
+  }
+
+  function isImageFile(file) {
+    if (!file) return false;
+    if (typeof file.type === "string" && file.type.startsWith("image/")) {
+      return true;
+    }
+    return /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(file.name || ""));
+  }
+
+  function formatKb(bytes) {
+    return (Number(bytes) / 1024).toFixed(1);
+  }
+
+  function stripLoopPrefix(text) {
+    return String(text || "").replace(/^\[hl:[0-9a-fA-F]{8}:\d+\]\s*/, "");
+  }
+
+  function parseLoopHop(env) {
+    const tag = String(env.loop_tag || "").trim();
+    const m = tag.match(/^hl:([0-9a-fA-F]{8}):(\d+)$/);
+    if (m) return { origin: m[1], hop: Number(m[2]) };
+    const m2 = String(env.text || "").match(/^\[hl:([0-9a-fA-F]{8}):(\d+)\]/);
+    if (m2) return { origin: m2[1], hop: Number(m2[2]) };
+    return { origin: "", hop: 0 };
+  }
+
+  function normalizeCaps(caps) {
+    const c = caps || {};
+    const kinds = Array.isArray(c.kinds) ? c.kinds.map((k) => String(k).toLowerCase()) : [];
+    const modes = Array.isArray(c.modes) ? c.modes.map((m) => String(m)) : [];
+    return {
+      kinds,
+      modes,
+      max_text_bytes: c.max_text_bytes ?? null,
+      max_file_bytes: c.max_file_bytes ?? null,
+      max_audio_s: c.max_audio_s ?? null,
+      max_image_dims: Array.isArray(c.max_image_dims) ? c.max_image_dims : null,
+      supports_ack: Boolean(c.supports_ack),
+      supports_store_forward: Boolean(c.supports_store_forward),
+      supports_broadcast: c.supports_broadcast !== false,
+      supports_direct: c.supports_direct !== false,
+      supports_encryption: Boolean(c.supports_encryption),
+      encryption_active: Boolean(c.encryption_active),
+      regulatory_domain: String(c.regulatory_domain || "unknown").toLowerCase(),
+      half_duplex_rf: c.half_duplex_rf !== false,
+      radio_group: String(c.radio_group || "independent"),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Theme Persistence
+  // ---------------------------------------------------------------------------
+  function applyTheme(themeId) {
+    const found = THEMES.find((t) => t.id === themeId) || THEMES[0];
+    if (found.id === "dusk") {
+      document.body.removeAttribute("data-theme");
+    } else {
+      document.body.setAttribute("data-theme", found.id);
+    }
+    $("themeBtn").textContent = found.label;
+    rebuildWaterfallPalette();
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, found.id);
+    } catch (_err) {
+      // Ignore storage errors in restricted contexts.
+    }
+  }
+
+  function cycleTheme() {
+    const cur = document.body.getAttribute("data-theme") || "dusk";
+    const idx = THEMES.findIndex((t) => t.id === cur);
+    const next = THEMES[(idx + 1) % THEMES.length];
+    applyTheme(next.id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fetch + Auth + CSRF
+  // ---------------------------------------------------------------------------
+  class AuthRequiredError extends Error {
+    constructor() {
+      super("Authentication required");
+    }
+  }
+
+  function showAuthModal(msg) {
+    state.authRequired = true;
+    closeSse();
+    const dlg = $("authDialog");
+    const errEl = $("authError");
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    if (!dlg.open) {
+      dlg.showModal();
+    }
+    $("authTokenInput").focus();
+  }
+
+  async function apiFetch(url, options) {
+    const opts = Object.assign({ credentials: "same-origin" }, options || {});
+    const method = String(opts.method || "GET").toUpperCase();
+    const headers = new Headers(opts.headers || {});
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      headers.set("X-Howlink-Request", "1");
+    }
+    if (opts.json !== undefined) {
+      headers.set("Content-Type", "application/json");
+      opts.body = JSON.stringify(opts.json);
+      delete opts.json;
+    }
+    opts.headers = headers;
+
+    const res = await fetch(url, opts);
+    if (res.status === 401) {
+      showAuthModal();
+      throw new AuthRequiredError();
+    }
+    const ct = res.headers.get("content-type") || "";
+    let data = null;
+    if (ct.includes("application/json")) {
+      data = await res.json().catch(() => null);
+    } else {
+      const txt = await res.text().catch(() => "");
+      data = txt ? { detail: txt } : null;
+    }
+    if (!res.ok) {
+      const errMsg =
+        (data && (data.error || data.message || data.detail)) ||
+        `HTTP ${res.status}`;
+      const err = new Error(errMsg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  // ---------------------------------------------------------------------------
+  // State Ingestion & Reconciliation
+  // ---------------------------------------------------------------------------
+  function ingestLinks(rawLinks) {
+    let arr = [];
+    if (Array.isArray(rawLinks)) {
+      arr = rawLinks;
+    } else if (rawLinks && typeof rawLinks === "object") {
+      arr = Object.entries(rawLinks).map(([id, v]) =>
+        Object.assign({ link_id: id }, v)
+      );
+    }
+    state.links = arr.map((item) => {
+      const id = item.link_id || item.id || "";
+      return Object.assign({}, item, {
+        link_id: id,
+        link_kind: item.link_kind || item.kind || item.adapter || "",
+        status: item.status || "unknown",
+        mode: item.mode || (item.meta && item.meta.mode) || "",
+        capabilities: normalizeCaps(item.capabilities),
+      });
+    });
+    state.linksById = new Map(state.links.map((l) => [l.link_id, l]));
+  }
+
+  function ingestProfiles(rawProfiles) {
+    if (Array.isArray(rawProfiles)) {
+      state.profiles = rawProfiles;
+    } else if (rawProfiles && typeof rawProfiles === "object") {
+      state.profiles = Object.entries(rawProfiles).map(([id, v]) =>
+        Object.assign({ id }, v)
+      );
+    } else {
+      state.profiles = [];
+    }
+  }
+
+  function ingestRigs(rawRigs, singleRig) {
+    if (Array.isArray(rawRigs)) {
+      const map = {};
+      for (const r of rawRigs) {
+        const key = r.rig_group || (r.rig_state && r.rig_state.rig_group) || "rig0";
+        map[key] = r;
+      }
+      state.rigs = map;
+    } else if (rawRigs && typeof rawRigs === "object") {
+      state.rigs = rawRigs;
+    } else if (singleRig && typeof singleRig === "object") {
+      const key =
+        singleRig.rig_group ||
+        (singleRig.rig_state && singleRig.rig_state.rig_group) ||
+        "rig0";
+      state.rigs = { [key]: singleRig };
+    }
+  }
+
+  function ingestContacts(rawContacts) {
+    state.contacts = Array.isArray(rawContacts) ? rawContacts : [];
+    state.contactsById = new Map(state.contacts.map((c) => [c.id, c]));
+  }
+
+  function ingestEnvelopes(rawList) {
+    const arr = Array.isArray(rawList) ? rawList : [];
+    state.envelopesById.clear();
+    for (const env of arr) {
+      if (env && env.id) {
+        state.envelopesById.set(env.id, env);
+      }
+    }
+    rebuildSortedEnvelopes();
+  }
+
+  function upsertEnvelope(env) {
+    if (!env || !env.id) return;
+    state.envelopesById.set(env.id, env);
+    rebuildSortedEnvelopes();
+  }
+
+  function rebuildSortedEnvelopes() {
+    state.envelopes = Array.from(state.envelopesById.values()).sort((a, b) => {
+      const dt = (Number(a.ts) || 0) - (Number(b.ts) || 0);
+      if (dt !== 0) return dt;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  }
+
+  async function loadState() {
+    const [data, msgRes] = await Promise.all([
+      apiFetch("/api/state"),
+      apiFetch("/api/messages?limit=200"),
+    ]);
+    if (!data || typeof data !== "object") return;
+
+    if (data.station) {
+      state.station = Object.assign({}, state.station, data.station);
+    }
+    state.sandbox = Boolean(data.sandbox);
+    if (data.impairments) {
+      state.impairments = Object.assign({}, state.impairments, data.impairments);
+    }
+    ingestProfiles(data.profiles || data.rig_profiles || data.presets);
+    ingestRigs(data.rigs, data.rig);
+    ingestLinks(data.links || data.link_states);
+    ingestContacts(data.contacts);
+    if (Array.isArray(msgRes && msgRes.messages)) {
+      ingestEnvelopes(msgRes.messages);
+    } else if (Array.isArray(data.envelopes || data.messages)) {
+      ingestEnvelopes(data.envelopes || data.messages);
+    }
+    state.peers = Array.isArray(data.peers) ? data.peers : [];
+    if (Array.isArray(data.relay_audit)) {
+      state.relayAudit = data.relay_audit;
+    }
+
+    renderAll();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Top Rig & Radio Bus Bar
+  // ---------------------------------------------------------------------------
+  function getPrimaryRig() {
+    const keys = Object.keys(state.rigs);
+    if (!keys.length) return null;
+    return state.rigs.rig0 || state.rigs[keys[0]];
+  }
+
+  function renderTopBar() {
+    const st = state.station || {};
+    const call = st.callsign || "N0CALL";
+    const ssid = Number(st.ssid || 0);
+    $("stationCallsign").textContent = ssid > 0 ? `${call}-${ssid}` : call;
+    $("stationGrid").textContent = st.grid ? `[${st.grid}]` : "";
+
+    const ssePill = $("sseStatus");
+    const sseDot = $("sseDot");
+    const sseText = $("sseStatusText");
+    if (state.sseConnected) {
+      ssePill.className = "pill live";
+      sseDot.className = "dot ok";
+      sseText.textContent = "LIVE";
+    } else {
+      ssePill.className = "pill reconnecting";
+      sseDot.className = "dot warn";
+      sseText.textContent = "RECONNECTING";
+    }
+
+    $("sandboxBadge").hidden = !state.sandbox;
+    $("sandboxBtn").hidden = !state.sandbox;
+    if (!state.sandbox) {
+      $("sandboxDrawer").hidden = true;
+    }
+
+    renderRigControls();
+    renderLinkBusPills();
+    renderSandboxImpairments();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live 64-bin RF Waterfall Canvas
+  // ---------------------------------------------------------------------------
+  function parseCssColor(raw, fallback) {
+    const s = String(raw || "").trim();
+    const hex6 = s.match(/^#([0-9a-f]{6})$/i);
+    if (hex6) {
+      const v = parseInt(hex6[1], 16);
+      return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+    }
+    const hex3 = s.match(/^#([0-9a-f]{3})$/i);
+    if (hex3) {
+      const h = hex3[1];
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+      ];
+    }
+    const rgb = s.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i);
+    if (rgb) {
+      return [
+        Math.min(255, Number(rgb[1])),
+        Math.min(255, Number(rgb[2])),
+        Math.min(255, Number(rgb[3])),
+      ];
+    }
+    return fallback;
+  }
+
+  function rebuildWaterfallPalette() {
+    const cs = getComputedStyle(document.body);
+    const c0 = parseCssColor(cs.getPropertyValue("--chassis"), [22, 30, 39]);
+    const c1 = parseCssColor(cs.getPropertyValue("--patina"), [111, 154, 141]);
+    const c2 = parseCssColor(cs.getPropertyValue("--phosphor"), [255, 181, 71]);
+    const c3 = parseCssColor(cs.getPropertyValue("--alarm"), [212, 86, 63]);
+
+    const lut = new Uint8ClampedArray(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      let a;
+      let b;
+      let u;
+      if (t < 0.35) {
+        a = c0;
+        b = c1;
+        u = t / 0.35;
+      } else if (t < 0.72) {
+        a = c1;
+        b = c2;
+        u = (t - 0.35) / 0.37;
+      } else {
+        a = c2;
+        b = c3;
+        u = (t - 0.72) / 0.28;
+      }
+      lut[i * 3] = Math.round(a[0] + (b[0] - a[0]) * u);
+      lut[i * 3 + 1] = Math.round(a[1] + (b[1] - a[1]) * u);
+      lut[i * 3 + 2] = Math.round(a[2] + (b[2] - a[2]) * u);
+    }
+    waterfallLut = lut;
+
+    const canvas = $("waterfallCanvas");
+    if (canvas && !state.waterfallHasData) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = `rgb(${c0[0]}, ${c0[1]}, ${c0[2]})`;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+  }
+
+  function handleAudioSpectrum(ev) {
+    if (!ev || typeof ev.bins_b64 !== "string" || !ev.bins_b64.length) return;
+    const canvas = $("waterfallCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let binStr;
+    try {
+      binStr = atob(ev.bins_b64);
+    } catch (_err) {
+      return;
+    }
+    const binLen = binStr.length;
+    if (!binLen) return;
+
+    if (!waterfallLut) {
+      rebuildWaterfallPalette();
+    }
+
+    const bins = new Uint8Array(binLen);
+    let maxVal = 0;
+    let maxIdx = 0;
+    for (let i = 0; i < binLen; i++) {
+      const v = binStr.charCodeAt(i) & 255;
+      bins[i] = v;
+      if (v > maxVal) {
+        maxVal = v;
+        maxIdx = i;
+      }
+    }
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const shift = 2;
+    if (h > shift) {
+      const prev = ctx.getImageData(0, 0, w, h - shift);
+      ctx.putImageData(prev, 0, shift);
+    }
+
+    const band = ctx.createImageData(w, shift);
+    const dst = band.data;
+    const lut = waterfallLut;
+    for (let x = 0; x < w; x++) {
+      const bi = Math.min(binLen - 1, Math.floor((x * binLen) / w));
+      const v = bins[bi];
+      const li = v * 3;
+      const r = lut[li];
+      const g = lut[li + 1];
+      const b = lut[li + 2];
+      const o0 = x * 4;
+      const o1 = (w + x) * 4;
+      dst[o0] = r;
+      dst[o0 + 1] = g;
+      dst[o0 + 2] = b;
+      dst[o0 + 3] = 255;
+      dst[o1] = r;
+      dst[o1 + 1] = g;
+      dst[o1 + 2] = b;
+      dst[o1 + 3] = 255;
+    }
+    ctx.putImageData(band, 0, 0);
+    state.waterfallHasData = true;
+
+    const fMinRaw = Number(ev.min_hz ?? ev.freq_min_hz ?? ev.f_min_hz ?? 300);
+    const fMaxRaw = Number(ev.max_hz ?? ev.freq_max_hz ?? ev.f_max_hz ?? 3000);
+    const fMin = Number.isFinite(fMinRaw) ? fMinRaw : 300;
+    const fMax = Number.isFinite(fMaxRaw) && fMaxRaw > fMin ? fMaxRaw : 3000;
+
+    const hasEvPeakHz = ev.peak_hz !== null && ev.peak_hz !== undefined && Number.isFinite(Number(ev.peak_hz));
+    const peakHz = hasEvPeakHz
+      ? Number(ev.peak_hz)
+      : maxVal > 0
+        ? fMin + ((maxIdx + 0.5) / binLen) * (fMax - fMin)
+        : 0;
+
+    const evDbRaw = ev.rms_db ?? ev.peak_dbfs ?? ev.peak_db ?? ev.dbfs;
+    const peakDb =
+      evDbRaw !== null && evDbRaw !== undefined && Number.isFinite(Number(evDbRaw))
+        ? Number(evDbRaw)
+        : (maxVal / 255) * 80 - 80;
+
+    const hzEl = $("wfPeakHz");
+    const dbEl = $("wfPeakDb");
+    const srcEl = $("wfSource");
+    if (hzEl) hzEl.textContent = peakHz > 0 ? `${Math.round(peakHz)} Hz` : "--- Hz";
+    if (dbEl) dbEl.textContent = `${peakDb.toFixed(1)} dBFS`;
+    if (srcEl) {
+      const label = ev.rig_group || ev.link_id || "live";
+      srcEl.textContent = `${binLen}-bin · ${label}`;
+    }
+  }
+
+  function renderRigControls() {
+    const rig = getPrimaryRig();
+    const rs = (rig && rig.rig_state) || rig || {};
+    const activeProfileId =
+      (rig && rig.active_profile_id) || rs.profile_id || "";
+
+    const sel = $("rigProfileSelect");
+    const prevVal = sel.value;
+    clearNode(sel);
+    sel.appendChild(el("option", { value: "", textContent: "-- Select Profile --" }));
+    for (const p of state.profiles) {
+      const freqStr = p.freq_hz ? ` (${formatFreqHz(p.freq_hz)} ${p.mode || ""})` : "";
+      sel.appendChild(
+        el("option", {
+          value: p.id,
+          textContent: `${p.label || p.name || p.id}${freqStr}`,
+        })
+      );
+    }
+    sel.value = activeProfileId || (state.profiles.some((p) => p.id === prevVal) ? prevVal : "");
+
+    $("vfoFreq").textContent = formatFreqHz(rs.freq_hz);
+    $("vfoMode").textContent = rs.mode || "--";
+    const pttEl = $("vfoPtt");
+    const isTx = Boolean(rs.ptt || rs.state === "tx");
+    pttEl.textContent = isTx ? "TX" : "RX";
+    pttEl.classList.toggle("tx", isTx);
+
+    const sMeter = rs.s_meter || (rs.strength_db != null ? `${Number(rs.strength_db).toFixed(0)} dB` : "S0");
+    $("vfoSMeter").textContent = sMeter;
+
+    const owner =
+      (rig && rig.active_adapter_id) || rs.owner_id || rs.state || "idle";
+    $("vfoOwner").textContent = `owner: ${owner}`;
+  }
+
+  function linkDotClass(link) {
+    const s = String(link.status || "").toLowerCase();
+    if (s === "connected" || s === "active" || s === "ready") return "ok";
+    if (s === "degraded" || s === "parked" || s === "busy" || s === "connecting") return "warn";
+    if (s === "error" || s === "failed" || s === "stopped") return "err";
+    return "";
+  }
+
+  function renderLinkBusPills() {
+    const box = $("linkBusPills");
+    clearNode(box);
+    if (!state.links.length) {
+      box.appendChild(el("span", { className: "hint", textContent: "No links configured" }));
+      return;
+    }
+    for (const link of state.links) {
+      const caps = link.capabilities;
+      const isActiveFilter = state.scope === "links" && state.filterLinkId === link.link_id;
+      const pill = el(
+        "button",
+        {
+          type: "button",
+          className: `link-pill${isActiveFilter ? " active-filter" : ""}`,
+          title: `${link.link_id} (${link.link_kind}) - ${link.status}${link.detail ? ": " + link.detail : ""}`,
+          on: {
+            click: () => {
+              state.scope = "links";
+              state.filterLinkId =
+                state.filterLinkId === link.link_id ? null : link.link_id;
+              state.filterContactId = null;
+              if (state.filterLinkId) {
+                $("compLink").value = state.filterLinkId;
+                onComposerLinkChange();
+              }
+              renderScopeAndSidebar();
+              renderLinkBusPills();
+              renderTimeline();
+            },
+          },
+        },
+        el("span", { className: `dot ${linkDotClass(link)}` }),
+        el("span", { textContent: link.link_id }),
+        el("span", { className: "badge-mini", textContent: link.status })
+      );
+      if (caps.encryption_active) {
+        pill.appendChild(el("span", { className: "badge-mini enc", textContent: "ENC" }));
+      } else if (caps.regulatory_domain === "amateur_part97") {
+        pill.appendChild(el("span", { className: "badge-mini p97", textContent: "P97" }));
+      }
+      box.appendChild(pill);
+    }
+  }
+
+  function renderSandboxImpairments() {
+    const imp = state.impairments || {};
+    if (imp.snr_db !== undefined && imp.snr_db !== null) {
+      $("impSnr").value = String(imp.snr_db);
+      $("impSnrVal").textContent = `${imp.snr_db} dB`;
+    }
+    if (imp.fade_depth_db !== undefined) {
+      $("impFadeDepth").value = String(imp.fade_depth_db);
+      $("impFadeDepthVal").textContent = `${imp.fade_depth_db} dB`;
+    }
+    if (imp.fade_hz !== undefined && imp.fade_hz !== null) {
+      $("impFadeRate").value = String(imp.fade_hz);
+      $("impFadeRateVal").textContent = `${Number(imp.fade_hz).toFixed(1)} Hz`;
+    }
+    if (imp.drop_pct !== undefined) {
+      $("impDropPct").value = String(imp.drop_pct);
+      $("impDropPctVal").textContent = `${imp.drop_pct}%`;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Left Sidebar (Scope & Contact Book)
+  // ---------------------------------------------------------------------------
+  function populateLinkDropdowns() {
+    const linkSelects = [$("cePreferredLink"), $("ceLinkId"), $("compLink"), $("fwdLink")];
+    for (const sel of linkSelects) {
+      const prev = sel.value;
+      clearNode(sel);
+      if (sel.id === "cePreferredLink" || sel.id === "ceLinkId") {
+        sel.appendChild(el("option", { value: "", textContent: "(any / none)" }));
+      }
+      for (const link of state.links) {
+        sel.appendChild(
+          el("option", {
+            value: link.link_id,
+            textContent: `${link.link_id} (${link.link_kind})`,
+          })
+        );
+      }
+      if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+        sel.value = prev;
+      }
+    }
+  }
+
+  function populateContactDropdowns() {
+    for (const sel of [$("compContact"), $("fwdContact")]) {
+      const prev = sel.value;
+      clearNode(sel);
+      sel.appendChild(
+        el("option", { value: "", textContent: "Broadcast / Direct Address" })
+      );
+      for (const c of state.contacts) {
+        const label = c.callsign
+          ? `${c.display_name} (${c.callsign})`
+          : c.display_name;
+        sel.appendChild(el("option", { value: c.id, textContent: label }));
+      }
+      if (prev && state.contactsById.has(prev)) {
+        sel.value = prev;
+      }
+    }
+  }
+
+  function renderScopeAndSidebar() {
+    const scopeBtns = $("scopeFilters").querySelectorAll("button[data-scope]");
+    for (const btn of scopeBtns) {
+      btn.classList.toggle("active", btn.dataset.scope === state.scope);
+    }
+
+    const linkBar = $("linkFilterBar");
+    clearNode(linkBar);
+    if (state.scope === "links") {
+      linkBar.hidden = false;
+      for (const link of state.links) {
+        linkBar.appendChild(
+          el("button", {
+            type: "button",
+            className: `small${state.filterLinkId === link.link_id ? " active" : ""}`,
+            textContent: link.link_id,
+            on: {
+              click: () => {
+                state.filterLinkId =
+                  state.filterLinkId === link.link_id ? null : link.link_id;
+                renderScopeAndSidebar();
+                renderLinkBusPills();
+                renderTimeline();
+              },
+            },
+          })
+        );
+      }
+    } else {
+      linkBar.hidden = true;
+    }
+
+    const activeBar = $("activeFilterBar");
+    if (state.scope === "links" && state.filterLinkId) {
+      activeBar.hidden = false;
+      $("activeFilterLabel").textContent = `Link: ${state.filterLinkId}`;
+      $("timelineScopeLabel").textContent = `Link: ${state.filterLinkId}`;
+    } else if (state.scope === "contacts" && state.filterContactId) {
+      const c = state.contactsById.get(state.filterContactId);
+      const name = c ? c.display_name : state.filterContactId;
+      activeBar.hidden = false;
+      $("activeFilterLabel").textContent = `Contact: ${name}`;
+      $("timelineScopeLabel").textContent = `Contact: ${name}`;
+    } else {
+      activeBar.hidden = true;
+      $("timelineScopeLabel").textContent =
+        state.scope === "links"
+          ? "Links (All)"
+          : state.scope === "contacts"
+            ? "Contacts (All)"
+            : "All Traffic";
+    }
+
+    renderContactBook();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Offline Tactical Bearing & Range Radar (Pure SVG)
+  // ---------------------------------------------------------------------------
+  function collectRadarTargets() {
+    const byKey = new Map();
+    const ownCall = String((state.station && state.station.callsign) || "")
+      .trim()
+      .toUpperCase();
+
+    const consider = (keyRaw, entry) => {
+      const key = String(keyRaw || "").trim().toUpperCase();
+      if (!key) return;
+      if (!Number.isFinite(entry.lat) || !Number.isFinite(entry.lon)) return;
+      if (entry.lat < -90 || entry.lat > 90 || entry.lon < -180 || entry.lon > 180) {
+        return;
+      }
+      const prev = byKey.get(key);
+      if (!prev || entry.ts >= prev.ts) {
+        byKey.set(key, Object.assign({ key }, entry));
+      }
+    };
+
+    for (const p of state.peers) {
+      if (!p || p.lat === null || p.lat === undefined || p.lon === null || p.lon === undefined) {
+        continue;
+      }
+      const lat = Number(p.lat);
+      const lon = Number(p.lon);
+      const addr = String(p.address || p.display_name || "").trim();
+      const label = String(p.display_name || p.address || "?").trim();
+      consider(addr || label, {
+        label,
+        lat,
+        lon,
+        ts: Number(p.last_seen) || 0,
+        linkId: p.link_id || "",
+        source: "peer",
+      });
+    }
+
+    for (const env of state.envelopes) {
+      if (!env || String(env.direction || "").toLowerCase() === "tx") continue;
+      const pos = extractPosition(env);
+      if (!pos) continue;
+      const contact = env.contact_id ? state.contactsById.get(env.contact_id) : null;
+      const sender = String(env.sender || "").trim();
+      const label = contact
+        ? contact.callsign || contact.display_name
+        : sender || "unknown";
+      consider(sender || label, {
+        label,
+        lat: pos.lat,
+        lon: pos.lon,
+        ts: Number(env.ts) || 0,
+        linkId: env.link_id || "",
+        source: "env",
+      });
+    }
+
+    let qth = null;
+    let qthMode = "station";
+    const stLat = state.station && state.station.latitude;
+    const stLon = state.station && state.station.longitude;
+    if (
+      stLat !== null &&
+      stLat !== undefined &&
+      stLon !== null &&
+      stLon !== undefined &&
+      Number.isFinite(Number(stLat)) &&
+      Number.isFinite(Number(stLon))
+    ) {
+      qth = { lat: Number(stLat), lon: Number(stLon) };
+    } else {
+      for (let i = state.envelopes.length - 1; i >= 0; i--) {
+        const env = state.envelopes[i];
+        if (String(env.direction || "").toLowerCase() !== "tx") continue;
+        const pos = extractPosition(env);
+        if (pos) {
+          qth = { lat: pos.lat, lon: pos.lon };
+          qthMode = "tx";
+          break;
+        }
+      }
+    }
+
+    const targets = Array.from(byKey.values());
+    if (!qth && targets.length) {
+      let sumLat = 0;
+      let sumLon = 0;
+      for (const t of targets) {
+        sumLat += t.lat;
+        sumLon += t.lon;
+      }
+      qth = { lat: sumLat / targets.length, lon: sumLon / targets.length };
+      qthMode = "centroid";
+    }
+
+    const plotted = [];
+    if (qth) {
+      for (const t of targets) {
+        const distKm = haversineKm(qth.lat, qth.lon, t.lat, t.lon);
+        const keyBase = t.key.replace(/-\d+$/, "");
+        if (qthMode === "station" && ownCall && keyBase === ownCall && distKm < 0.05) {
+          continue;
+        }
+        const bearingDeg =
+          distKm < 0.001 ? 0 : initialBearingDeg(qth.lat, qth.lon, t.lat, t.lon);
+        plotted.push(
+          Object.assign({}, t, {
+            distKm,
+            bearingDeg,
+            grid: toMaidenhead6(t.lat, t.lon),
+          })
+        );
+      }
+    }
+
+    return { qth, qthMode, targets: plotted };
+  }
+
+  function formatRadarTargetReadout(t) {
+    const dir = bearingToCompass(t.bearingDeg);
+    const linkPart = t.linkId ? ` · ${t.linkId}` : "";
+    return `${t.label}: ${Math.round(t.bearingDeg)}\u00b0 ${dir} · ${t.distKm.toFixed(1)} km · ${t.grid}${linkPart}`;
+  }
+
+  function formatRingLabel(km) {
+    return km >= 10 ? `${Math.round(km)}` : `${Number(km.toFixed(1))}`;
+  }
+
+  function renderRadar() {
+    const wrap = $("radarPlotWrap");
+    const rangeLabel = $("radarRangeLabel");
+    const readout = $("radarReadout");
+    if (!wrap || !rangeLabel || !readout) return;
+
+    const { qth, qthMode, targets } = collectRadarTargets();
+    const maxDist = targets.reduce((acc, t) => Math.max(acc, t.distKm), 0);
+    const scaleKm = niceRadarScaleKm(maxDist);
+
+    const cx = 120;
+    const cy = 120;
+    const R = 90;
+
+    const svg = svgEl("svg", {
+      className: "radar-svg",
+      viewBox: "0 0 240 240",
+      role: "img",
+      "aria-label": "Tactical bearing and range radar plot",
+    });
+
+    // 3 concentric range rings
+    for (let i = 1; i <= 3; i++) {
+      const r = (R * i) / 3;
+      svg.appendChild(
+        svgEl("circle", {
+          className: `radar-ring${i === 3 ? " radar-ring-outer" : ""}`,
+          cx,
+          cy,
+          r: r.toFixed(2),
+        })
+      );
+      svg.appendChild(
+        svgEl("text", {
+          className: "radar-ring-label",
+          x: cx + 3,
+          y: (cy - r + 9).toFixed(1),
+          textContent: `${formatRingLabel((scaleKm * i) / 3)} km`,
+        })
+      );
+    }
+
+    // N-S and E-W crosshair axes
+    svg.appendChild(svgEl("line", { className: "radar-axis", x1: cx, y1: cy - R, x2: cx, y2: cy + R }));
+    svg.appendChild(svgEl("line", { className: "radar-axis", x1: cx - R, y1: cy, x2: cx + R, y2: cy }));
+
+    // Cardinal ticks and labels (N / E / S / W)
+    const cardinals = [
+      { label: "N", angle: -90 },
+      { label: "E", angle: 0 },
+      { label: "S", angle: 90 },
+      { label: "W", angle: 180 },
+    ];
+    for (const c of cardinals) {
+      const rad = (c.angle * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      svg.appendChild(
+        svgEl("line", {
+          className: "radar-tick",
+          x1: (cx + cos * (R - 4)).toFixed(1),
+          y1: (cy + sin * (R - 4)).toFixed(1),
+          x2: (cx + cos * (R + 4)).toFixed(1),
+          y2: (cy + sin * (R + 4)).toFixed(1),
+        })
+      );
+      svg.appendChild(
+        svgEl("text", {
+          className: "radar-cardinal",
+          x: (cx + cos * (R + 15)).toFixed(1),
+          y: (cy + sin * (R + 15)).toFixed(1),
+          textContent: c.label,
+        })
+      );
+    }
+
+    // Center QTH marker
+    const qthText = qthMode === "centroid" ? "CTR" : "QTH";
+    const qthTitle =
+      qth && qthMode === "station"
+        ? `QTH: ${qth.lat.toFixed(4)}, ${qth.lon.toFixed(4)} (${toMaidenhead6(qth.lat, qth.lon)})`
+        : qth && qthMode === "tx"
+          ? `Last TX pos: ${qth.lat.toFixed(4)}, ${qth.lon.toFixed(4)}`
+          : qth && qthMode === "centroid"
+            ? "No station QTH set; centered on target centroid"
+            : "No station QTH configured";
+    svg.appendChild(
+      svgEl("circle", { className: "radar-qth", cx, cy, r: "4" }, svgEl("title", { textContent: qthTitle }))
+    );
+    svg.appendChild(
+      svgEl("text", {
+        className: "radar-qth-label",
+        x: cx,
+        y: cy + 13,
+        textContent: qthText,
+      })
+    );
+
+    const defaultReadout = () => {
+      if (!targets.length) {
+        return qth
+          ? "No position fixes heard yet"
+          : "No QTH coordinates or position fixes";
+      }
+      const sel = state.selectedRadarTargetKey
+        ? targets.find((item) => item.key === state.selectedRadarTargetKey)
+        : null;
+      if (sel) {
+        return formatRadarTargetReadout(sel);
+      }
+      const prefix = qthMode === "centroid" ? "Relative to centroid · " : "";
+      return `${prefix}${targets.length} target${targets.length === 1 ? "" : "s"} · hover or click`;
+    };
+
+    for (const t of targets) {
+      const rad = ((t.bearingDeg - 90) * Math.PI) / 180;
+      const distPx = Math.min(1, t.distKm / scaleKm) * R;
+      const px = cx + Math.cos(rad) * distPx;
+      const py = cy + Math.sin(rad) * distPx;
+      const alignEnd = px > cx + 46;
+      const lx = alignEnd ? px - 6 : px + 6;
+      const ly = py > cy + 68 ? py - 5 : py + 3;
+      const shortLabel = t.label.length > 10 ? t.label.slice(0, 9) + "\u2026" : t.label;
+      const isSelected = state.selectedRadarTargetKey === t.key;
+
+      const g = svgEl(
+        "g",
+        {
+          className: `radar-target${isSelected ? " selected" : ""}`,
+          tabindex: "0",
+          role: "button",
+          "aria-label": formatRadarTargetReadout(t),
+          on: {
+            mouseenter: () => {
+              readout.textContent = formatRadarTargetReadout(t);
+            },
+            focus: () => {
+              readout.textContent = formatRadarTargetReadout(t);
+            },
+            mouseleave: () => {
+              readout.textContent = defaultReadout();
+            },
+            blur: () => {
+              readout.textContent = defaultReadout();
+            },
+            click: () => {
+              state.selectedRadarTargetKey =
+                state.selectedRadarTargetKey === t.key ? null : t.key;
+              renderRadar();
+            },
+            keydown: (ev) => {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                state.selectedRadarTargetKey =
+                  state.selectedRadarTargetKey === t.key ? null : t.key;
+                renderRadar();
+              }
+            },
+          },
+        },
+        svgEl("title", { textContent: formatRadarTargetReadout(t) }),
+        svgEl("circle", { className: "radar-hit", cx: px.toFixed(1), cy: py.toFixed(1), r: "10" }),
+        svgEl("circle", { className: "radar-dot", cx: px.toFixed(1), cy: py.toFixed(1), r: "3.8" }),
+        svgEl("text", {
+          className: "radar-target-label",
+          x: lx.toFixed(1),
+          y: ly.toFixed(1),
+          "text-anchor": alignEnd ? "end" : "start",
+          textContent: shortLabel,
+        })
+      );
+      svg.appendChild(g);
+    }
+
+    clearNode(wrap);
+    wrap.appendChild(svg);
+
+    if (!targets.length) {
+      rangeLabel.textContent = qth ? `0 fixes · ${formatRingLabel(scaleKm)} km` : "No fixes";
+    } else {
+      rangeLabel.textContent = `${targets.length} fix${targets.length === 1 ? "" : "es"} · ${formatRingLabel(scaleKm)} km max`;
+    }
+    readout.textContent = defaultReadout();
+  }
+
+  function renderContactBook() {
+    const list = $("contactList");
+    clearNode(list);
+    if (!state.contacts.length) {
+      list.appendChild(el("div", { className: "empty-note", textContent: "No contacts saved." }));
+      return;
+    }
+
+    for (const c of state.contacts) {
+      const isSelected = state.filterContactId === c.id;
+      const epContainer = el("div", { className: "endpoint-list" });
+      const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
+      if (!endpoints.length) {
+        epContainer.appendChild(el("span", { className: "hint", textContent: "No endpoints" }));
+      } else {
+        for (const ep of endpoints) {
+          const uri = ep.uri || `${ep.scheme}:${ep.address}`;
+          const linkNote = ep.link_id ? ` @${ep.link_id}` : "";
+          epContainer.appendChild(
+            el("span", {
+              className: "ep-badge",
+              textContent: `${uri}${linkNote}`,
+              title: `${uri}${linkNote}`,
+            })
+          );
+        }
+      }
+
+      // Inline add-endpoint form
+      const epScheme = el(
+        "select",
+        { "aria-label": "Endpoint scheme" },
+        ...["crowcall", "aprs", "meshtastic", "lxmf", "js8call", "fldigi", "sstv", "pipe"].map(
+          (s) => el("option", { value: s, textContent: s })
+        )
+      );
+      const epAddr = el("input", { type: "text", placeholder: "Address (e.g. K1ABC or !a1b2c3d4)" });
+      const epLinkSel = el(
+        "select",
+        { "aria-label": "Endpoint link" },
+        el("option", { value: "", textContent: "(any link)" }),
+        ...state.links.map((l) => el("option", { value: l.link_id, textContent: l.link_id }))
+      );
+      const epForm = el(
+        "form",
+        {
+          className: "ep-inline-form",
+          hidden: true,
+          on: {
+            submit: async (ev) => {
+              ev.preventDefault();
+              const address = epAddr.value.trim();
+              if (!address) return;
+              try {
+                await apiFetch(`/api/contacts/${encodeURIComponent(c.id)}/endpoints`, {
+                  method: "POST",
+                  json: {
+                    scheme: epScheme.value,
+                    address,
+                    link_id: epLinkSel.value || null,
+                  },
+                });
+                epAddr.value = "";
+                epForm.hidden = true;
+                await loadState();
+              } catch (err) {
+                setComposerFeedback(`Endpoint error: ${err.message}`, true);
+              }
+            },
+          },
+        },
+        el("div", { className: "form-row-2" }, epScheme, epAddr),
+        epLinkSel,
+        el(
+          "div",
+          { className: "contact-actions" },
+          el("button", { type: "submit", className: "small primary", textContent: "Add" }),
+          el("button", {
+            type: "button",
+            className: "small",
+            textContent: "Cancel",
+            on: {
+              click: () => {
+                epForm.hidden = true;
+              },
+            },
+          })
+        )
+      );
+
+      const card = el(
+        "div",
+        { className: `contact-item${isSelected ? " selected" : ""}` },
+        el(
+          "div",
+          { className: "contact-top" },
+          el("span", { className: "contact-name", textContent: c.display_name }),
+          c.callsign ? el("span", { className: "contact-call", textContent: c.callsign }) : null
+        ),
+        c.notes ? el("div", { className: "contact-notes", textContent: c.notes }) : null,
+        epContainer,
+        el(
+          "div",
+          { className: "contact-actions" },
+          el("button", {
+            type: "button",
+            className: "small",
+            textContent: "Filter",
+            on: {
+              click: () => {
+                state.scope = "contacts";
+                state.filterContactId = state.filterContactId === c.id ? null : c.id;
+                state.filterLinkId = null;
+                renderScopeAndSidebar();
+                renderLinkBusPills();
+                renderTimeline();
+              },
+            },
+          }),
+          el("button", {
+            type: "button",
+            className: "small primary",
+            textContent: "Compose",
+            on: {
+              click: () => {
+                $("compContact").value = c.id;
+                onComposerContactChange();
+              },
+            },
+          }),
+          el("button", {
+            type: "button",
+            className: "small",
+            textContent: "+ Endpoint",
+            on: {
+              click: () => {
+                epForm.hidden = !epForm.hidden;
+              },
+            },
+          }),
+          el("button", {
+            type: "button",
+            className: "small danger",
+            textContent: "Delete",
+            on: {
+              click: async () => {
+                try {
+                  await apiFetch(`/api/contacts/${encodeURIComponent(c.id)}`, {
+                    method: "DELETE",
+                  });
+                  if (state.filterContactId === c.id) {
+                    state.filterContactId = null;
+                  }
+                  await loadState();
+                } catch (err) {
+                  setComposerFeedback(`Delete failed: ${err.message}`, true);
+                }
+              },
+            },
+          })
+        ),
+        epForm
+      );
+      list.appendChild(card);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Chronological Timeline & Live SSTV Canvas
+  // ---------------------------------------------------------------------------
+  function matchesScopeAndSearch(env) {
+    if (state.scope === "links" && state.filterLinkId) {
+      if (env.link_id !== state.filterLinkId) return false;
+    } else if (state.scope === "contacts") {
+      if (state.filterContactId) {
+        if (env.contact_id !== state.filterContactId) return false;
+      } else if (!env.contact_id) {
+        return false;
+      }
+    }
+
+    const q = state.searchQuery.trim().toLowerCase();
+    if (q) {
+      const contact = env.contact_id ? state.contactsById.get(env.contact_id) : null;
+      const hay = [
+        env.sender,
+        env.recipient,
+        env.link_id,
+        env.link_kind,
+        env.mode,
+        env.kind,
+        env.text,
+        contact ? contact.display_name : "",
+        contact ? contact.callsign : "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderEnvelopeCard(env) {
+    const dir = String(env.direction || "rx").toLowerCase();
+    const status = String(env.status || "rx").toLowerCase();
+    const contact = env.contact_id ? state.contactsById.get(env.contact_id) : null;
+    const senderLabel =
+      dir === "rx" && contact
+        ? `${contact.display_name} (${env.sender})`
+        : env.sender || "?";
+    const recipLabel =
+      dir === "tx" && contact
+        ? `${contact.display_name} (${env.recipient})`
+        : env.recipient || "broadcast";
+
+    const card = el("article", {
+      className: `env-card ${dir} ${status}`,
+      dataset: { envId: env.id },
+    });
+
+    card.appendChild(
+      el(
+        "div",
+        { className: "env-head" },
+        el("span", { className: `dir-badge ${dir}`, textContent: dir.toUpperCase() }),
+        el("span", { className: "env-parties", textContent: `${senderLabel} -> ${recipLabel}` }),
+        el("span", {
+          className: "env-link",
+          textContent: `${env.link_id}${env.mode ? " / " + env.mode : ""}`,
+        }),
+        el("span", { className: `env-status ${status}`, textContent: status }),
+        el("span", {
+          className: "env-time",
+          textContent: formatTime(env.ts),
+          title: new Date((Number(env.ts) || 0) * 1000).toISOString(),
+        })
+      )
+    );
+
+    const kind = String(env.kind || "text").toLowerCase();
+
+    if (kind === "voice") {
+      if (env.artifact_id) {
+        const inlineUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`;
+        const dlUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}`;
+        card.appendChild(
+          el("audio", {
+            className: "env-audio",
+            controls: "controls",
+            preload: "none",
+            src: inlineUrl,
+          })
+        );
+        card.appendChild(
+          el(
+            "div",
+            { className: "env-file-box" },
+            el("span", { textContent: env.text || "Voice clip" }),
+            el("a", {
+              className: "artifact-link",
+              href: dlUrl,
+              download: "",
+              textContent: "Download WAV",
+            })
+          )
+        );
+      } else {
+        card.appendChild(
+          el("div", { className: "env-text", textContent: env.text || "(Voice clip unavailable)" })
+        );
+      }
+    } else if (kind === "file") {
+      const box = el("div", { className: "env-file-box" });
+      box.appendChild(el("span", { textContent: env.text || "File attachment" }));
+      if (env.artifact_id) {
+        box.appendChild(
+          el("a", {
+            className: "artifact-link",
+            href: `/api/artifacts/${encodeURIComponent(env.artifact_id)}`,
+            download: "",
+            textContent: "Download File",
+          })
+        );
+      }
+      card.appendChild(box);
+    } else if (kind === "position") {
+      const pos = extractPosition(env);
+      if (pos) {
+        const grid = toMaidenhead6(pos.lat, pos.lon);
+        const coordText = `${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)}${
+          pos.alt_m !== null ? ` (${pos.alt_m.toFixed(0)}m)` : ""
+        }`;
+        const copyBtn = el("button", {
+          type: "button",
+          className: "small",
+          textContent: "Copy Coords",
+          on: {
+            click: async () => {
+              try {
+                await navigator.clipboard.writeText(`${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)} (${grid})`);
+                copyBtn.textContent = "Copied";
+                setTimeout(() => {
+                  copyBtn.textContent = "Copy Coords";
+                }, 1500);
+              } catch (_err) {
+                copyBtn.textContent = "Copy failed";
+              }
+            },
+          },
+        });
+        card.appendChild(
+          el(
+            "div",
+            { className: "env-pos-box" },
+            el("span", { textContent: coordText }),
+            el("span", { className: "env-pos-grid", textContent: grid }),
+            copyBtn
+          )
+        );
+      }
+      if (env.text) {
+        card.appendChild(el("div", { className: "env-text", textContent: env.text }));
+      }
+    } else if (kind === "image") {
+      const sstvWrap = el("div", { className: "sstv-wrap" });
+      const canvas = el("canvas", {
+        className: "sstv-canvas",
+        width: "160",
+        height: "120",
+      });
+      sstvWrap.appendChild(canvas);
+      if (env.artifact_id) {
+        const imgUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`;
+        const dlUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}`;
+        const img = new Image();
+        img.addEventListener("load", () => {
+          canvas.width = img.naturalWidth || 160;
+          canvas.height = img.naturalHeight || 120;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(img, 0, 0);
+          }
+        });
+        img.src = imgUrl;
+        sstvWrap.appendChild(
+          el(
+            "div",
+            { className: "env-file-box" },
+            el("span", { textContent: env.text || "Image / SSTV" }),
+            el("a", {
+              className: "artifact-link",
+              href: dlUrl,
+              download: "",
+              textContent: "Download PNG",
+            })
+          )
+        );
+      } else if (env.text) {
+        sstvWrap.appendChild(el("div", { className: "env-text", textContent: env.text }));
+      }
+      card.appendChild(sstvWrap);
+    } else {
+      card.appendChild(el("div", { className: "env-text", textContent: env.text || "" }));
+    }
+
+    // RF metadata & Forward button
+    const metaRow = el("div", { className: "env-meta-row" });
+    const rf = env.rf_meta || {};
+    if (rf.snr_db !== undefined && rf.snr_db !== null) {
+      metaRow.appendChild(el("span", { textContent: `SNR ${rf.snr_db} dB` }));
+    }
+    if (rf.rssi_dbm !== undefined && rf.rssi_dbm !== null) {
+      metaRow.appendChild(el("span", { textContent: `RSSI ${rf.rssi_dbm} dBm` }));
+    }
+    if (rf.slant_ppm !== undefined && rf.slant_ppm !== null) {
+      metaRow.appendChild(el("span", { textContent: `Slant ${rf.slant_ppm} ppm` }));
+    }
+    if (rf.hops !== undefined && rf.hops !== null) {
+      metaRow.appendChild(el("span", { textContent: `Hops ${rf.hops}` }));
+    }
+    if (env.loop_tag) {
+      metaRow.appendChild(el("span", { textContent: `[${env.loop_tag}]` }));
+    }
+    if (env.raw_meta && (env.raw_meta.encryption_active || env.raw_meta.raw_encrypted)) {
+      metaRow.appendChild(el("span", { className: "badge-mini enc", textContent: "ENCRYPTED SRC" }));
+    }
+
+    metaRow.appendChild(
+      el("button", {
+        type: "button",
+        className: "small fwd-btn",
+        textContent: "Forward\u2026",
+        on: {
+          click: () => openForwardModal(env.id),
+        },
+      })
+    );
+    card.appendChild(metaRow);
+    return card;
+  }
+
+  function renderTimeline(options) {
+    const feed = $("timeline");
+    const wasNearBottom =
+      feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+
+    const visible = state.envelopes.filter(matchesScopeAndSearch);
+    $("timelineCount").textContent = `${visible.length} message${visible.length === 1 ? "" : "s"}`;
+
+    clearNode(feed);
+    if (!visible.length && !liveSstvFrames.size) {
+      feed.appendChild(el("div", { className: "empty-note", textContent: "No messages match current filter." }));
+    } else {
+      for (const env of visible) {
+        feed.appendChild(renderEnvelopeCard(env));
+      }
+      // Append any still-decoding live SSTV cards at the bottom
+      for (const entry of liveSstvFrames.values()) {
+        if (!state.filterLinkId || state.filterLinkId === entry.linkId) {
+          feed.appendChild(entry.cardEl);
+        }
+      }
+    }
+
+    if ((options && options.forceBottom) || wasNearBottom) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  // Live SSTV scanline decoder -> ImageData/putImageData
+  function handleSstvScanline(ev) {
+    if (!ev || ev.pixels_b64 === undefined) return;
+    const linkId = String(ev.link_id || "sstv");
+    const frameId = String(ev.frame_id ?? "0");
+    const key = `${linkId}:${frameId}`;
+    const width = Math.max(1, Number(ev.width) || 160);
+    const totalLines = Math.max(1, Number(ev.total_lines) || 120);
+    const line = Math.max(0, Math.min(totalLines - 1, Number(ev.line) || 0));
+    const isColor = Boolean(ev.color);
+
+    let entry = liveSstvFrames.get(key);
+    if (!entry) {
+      const canvas = el("canvas", {
+        className: "sstv-canvas",
+        width: String(width),
+        height: String(totalLines),
+      });
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#0b0f14";
+        ctx.fillRect(0, 0, width, totalLines);
+      }
+      const statusEl = el("span", {
+        className: "env-status",
+        textContent: `RX LIVE 1/${totalLines}`,
+      });
+      const snrEl = el("span", { className: "hint", textContent: "" });
+      const cardEl = el(
+        "article",
+        { className: "env-card rx" },
+        el(
+          "div",
+          { className: "env-head" },
+          el("span", { className: "dir-badge rx", textContent: "RX" }),
+          el("span", { className: "env-parties", textContent: `SSTV (${ev.mode || "sstv"})` }),
+          el("span", { className: "env-link", textContent: linkId }),
+          statusEl
+        ),
+        el("div", { className: "sstv-wrap" }, canvas, snrEl)
+      );
+      entry = {
+        key,
+        linkId,
+        frameId,
+        mode: ev.mode || "",
+        width,
+        totalLines,
+        linesSeen: 0,
+        canvas,
+        ctx,
+        statusEl,
+        snrEl,
+        cardEl,
+      };
+      liveSstvFrames.set(key, entry);
+      const feed = $("timeline");
+      const empty = feed.querySelector(".empty-note");
+      if (empty) clearNode(feed);
+      feed.appendChild(cardEl);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    if (entry.ctx) {
+      const binStr = atob(ev.pixels_b64);
+      const imgData = entry.ctx.createImageData(width, 1);
+      const dst = imgData.data;
+      if (isColor) {
+        for (let x = 0; x < width; x++) {
+          const base = x * 3;
+          dst[x * 4] = binStr.charCodeAt(base) || 0;
+          dst[x * 4 + 1] = binStr.charCodeAt(base + 1) || 0;
+          dst[x * 4 + 2] = binStr.charCodeAt(base + 2) || 0;
+          dst[x * 4 + 3] = 255;
+        }
+      } else {
+        for (let x = 0; x < width; x++) {
+          const yVal = binStr.charCodeAt(x) || 0;
+          dst[x * 4] = yVal;
+          dst[x * 4 + 1] = yVal;
+          dst[x * 4 + 2] = yVal;
+          dst[x * 4 + 3] = 255;
+        }
+      }
+      entry.ctx.putImageData(imgData, 0, line);
+    }
+
+    entry.linesSeen += 1;
+    entry.statusEl.textContent = `RX LIVE ${line + 1}/${totalLines}`;
+    const lockTxt = ev.sync_locked ? "SYNC" : "UNLOCKED";
+    const snrTxt = ev.snr_est_db != null ? `SNR ${ev.snr_est_db} dB` : "";
+    const slantTxt = ev.slant_ppm != null ? `Slant ${ev.slant_ppm} ppm` : "";
+    entry.snrEl.textContent = [lockTxt, snrTxt, slantTxt].filter(Boolean).join(" · ");
+  }
+
+  function clearMatchingLiveSstv(env) {
+    if (!env || env.kind !== "image") return;
+    for (const [key, entry] of liveSstvFrames.entries()) {
+      if (entry.linkId === env.link_id) {
+        liveSstvFrames.delete(key);
+        if (entry.cardEl.parentNode) {
+          entry.cardEl.remove();
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Capability-Driven Composer
+  // ---------------------------------------------------------------------------
+  function getSelectedComposerLink() {
+    return state.linksById.get($("compLink").value) || state.links[0] || null;
+  }
+
+  function onComposerContactChange() {
+    const contactId = $("compContact").value;
+    if (!contactId) return;
+    const c = state.contactsById.get(contactId);
+    if (!c) return;
+    const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
+
+    // Try matching endpoint to current link, else pick preferred link or first reachable link
+    let curLink = getSelectedComposerLink();
+    let matchedEp =
+      curLink &&
+      endpoints.find(
+        (ep) =>
+          ep.link_id === curLink.link_id ||
+          ep.scheme === curLink.link_kind
+      );
+
+    if (!matchedEp && c.preferred_link_id && state.linksById.has(c.preferred_link_id)) {
+      $("compLink").value = c.preferred_link_id;
+      curLink = getSelectedComposerLink();
+      matchedEp = endpoints.find(
+        (ep) =>
+          ep.link_id === curLink.link_id ||
+          ep.scheme === curLink.link_kind
+      );
+    }
+
+    if (!matchedEp && endpoints.length) {
+      const ep = endpoints[0];
+      const byId = ep.link_id && state.linksById.get(ep.link_id);
+      const byKind = state.links.find((l) => l.link_kind === ep.scheme);
+      const targetLink = byId || byKind;
+      if (targetLink) {
+        $("compLink").value = targetLink.link_id;
+        matchedEp = ep;
+      }
+    }
+
+    if (matchedEp) {
+      $("compRecipient").value = matchedEp.address || "";
+    } else if (c.callsign) {
+      $("compRecipient").value = c.callsign;
+    }
+
+    onComposerLinkChange();
+  }
+
+  function onComposerLinkChange() {
+    const link = getSelectedComposerLink();
+    const modeSel = $("compMode");
+    clearNode(modeSel);
+
+    if (!link) {
+      $("compCapsSummary").textContent = "No active link selected";
+      $("rigSwitchNotice").hidden = true;
+      return;
+    }
+
+    const caps = link.capabilities;
+    if (caps.modes.length) {
+      for (const m of caps.modes) {
+        modeSel.appendChild(el("option", { value: m, textContent: m }));
+      }
+      if (link.mode && caps.modes.includes(link.mode)) {
+        modeSel.value = link.mode;
+      }
+      modeSel.disabled = false;
+    } else {
+      modeSel.appendChild(el("option", { value: "", textContent: link.mode || "default" }));
+      modeSel.disabled = true;
+    }
+
+    // Update Kind tabs per capabilities.kinds
+    const tabBtns = $("kindTabs").querySelectorAll("button[data-kind]");
+    const supported = new Set(caps.kinds);
+    for (const btn of tabBtns) {
+      const k = btn.dataset.kind;
+      const ok = supported.has(k);
+      btn.disabled = !ok;
+      btn.classList.toggle("active", ok && k === state.composerKind);
+    }
+    if (!supported.has(state.composerKind)) {
+      const fallback = ALL_KINDS.find((k) => supported.has(k)) || "text";
+      setComposerKind(fallback);
+    } else {
+      setComposerKind(state.composerKind);
+    }
+
+    // Capabilities summary
+    const bits = [];
+    bits.push(caps.regulatory_domain === "amateur_part97" ? "Part-97 Clear" : caps.regulatory_domain);
+    if (caps.encryption_active) bits.push("Encrypted");
+    if (caps.max_text_bytes != null) bits.push(`Max text: ${caps.max_text_bytes}B`);
+    if (caps.max_file_bytes != null && caps.max_file_bytes > 0) {
+      bits.push(`Max file: ${formatBytes(caps.max_file_bytes)}`);
+    }
+    if (caps.max_image_dims) {
+      bits.push(`Image: ${caps.max_image_dims[0]}x${caps.max_image_dims[1]}`);
+    }
+    $("compCapsSummary").textContent = bits.join(" · ");
+
+    // Rig-switch notice
+    renderRigSwitchNotice(link);
+    updateComposerByteCounter();
+    updateImagePreviewDims();
+  }
+
+  function renderRigSwitchNotice(link) {
+    const notice = $("rigSwitchNotice");
+    if (!link) {
+      notice.hidden = true;
+      return;
+    }
+    const groupName = link.capabilities.radio_group || "independent";
+    if (groupName === "independent" || !link.capabilities.half_duplex_rf) {
+      notice.hidden = true;
+      return;
+    }
+    const rig = state.rigs[groupName] || getPrimaryRig();
+    if (!rig) {
+      notice.hidden = true;
+      return;
+    }
+    const activeId =
+      rig.active_adapter_id || (rig.rig_state && rig.rig_state.owner_id) || "";
+    const activeClean = String(activeId).replace(/^[a-z]+:/, "");
+    if (activeClean && activeClean !== link.link_id) {
+      notice.textContent = `Rig Notice: ${groupName} is currently on "${activeClean}". Transmitting on "${link.link_id}" will park "${activeClean}" and switch rig profile/VFO.`;
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+    }
+  }
+
+  function setComposerKind(kind) {
+    state.composerKind = kind;
+    const tabBtns = $("kindTabs").querySelectorAll("button[data-kind]");
+    for (const btn of tabBtns) {
+      btn.classList.toggle("active", btn.dataset.kind === kind && !btn.disabled);
+    }
+    const panels = document.querySelectorAll("[data-kind-panel]");
+    for (const p of panels) {
+      p.hidden = p.dataset.kindPanel !== kind;
+    }
+    updateComposerByteCounter();
+  }
+
+  function updateComposerByteCounter() {
+    const link = getSelectedComposerLink();
+    const maxBytes = link ? link.capabilities.max_text_bytes : null;
+
+    if (state.composerKind === "text") {
+      const len = utf8ByteLength($("compText").value);
+      const row = $("byteRow");
+      const counter = $("byteCounter");
+      if (maxBytes != null) {
+        counter.textContent = `${len} / ${maxBytes} bytes UTF-8`;
+        const over = len > maxBytes;
+        row.classList.toggle("over", over);
+        $("compSendBtn").disabled = over;
+      } else {
+        counter.textContent = `${len} bytes UTF-8`;
+        row.classList.remove("over");
+        $("compSendBtn").disabled = false;
+      }
+    } else if (state.composerKind === "image") {
+      const len = utf8ByteLength($("compImageCaption").value);
+      const row = $("imageByteRow");
+      const counter = $("imageByteCounter");
+      if (maxBytes != null) {
+        counter.textContent = `${len} / ${maxBytes} bytes UTF-8`;
+        const over = len > maxBytes;
+        row.classList.toggle("over", over);
+        $("compSendBtn").disabled = over;
+      } else {
+        counter.textContent = `${len} bytes UTF-8`;
+        row.classList.remove("over");
+        $("compSendBtn").disabled = false;
+      }
+    } else {
+      $("compSendBtn").disabled = false;
+    }
+  }
+
+  function updateImagePreviewDims() {
+    const link = getSelectedComposerLink();
+    const dims = link && link.capabilities.max_image_dims;
+    const canvas = $("compImagePreview");
+    const w = dims ? dims[0] : 320;
+    const h = dims ? dims[1] : 240;
+    if (!state.composerImageFile) {
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#0d131a";
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = "#6f9a8d";
+        ctx.font = "12px monospace";
+        ctx.fillText(`Preview ${w}x${h}`, 10, 22);
+      }
+      $("compImageInfo").textContent = dims
+        ? `Target SSTV frame: ${w}x${h}`
+        : "Original image dimensions";
+      return;
+    }
+    const url = URL.createObjectURL(state.composerImageFile);
+    const img = new Image();
+    img.addEventListener("load", () => {
+      const targetW = dims ? dims[0] : Math.min(320, img.naturalWidth || 320);
+      const targetH = dims ? dims[1] : Math.min(240, img.naturalHeight || 240);
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+      }
+      $("compImageInfo").textContent = `Scaled preview: ${targetW}x${targetH} (${formatBytes(
+        state.composerImageFile.size
+      )})`;
+      URL.revokeObjectURL(url);
+    });
+    img.src = url;
+  }
+
+  function updateFileImagePreview() {
+    const wrap = $("compFilePreviewWrap");
+    const canvas = $("compFilePreview");
+    const info = $("compFilePreviewInfo");
+    const f = state.composerFile;
+    if (!wrap || !canvas || !info) return;
+    if (!isImageFile(f)) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    const url = URL.createObjectURL(f);
+    const img = new Image();
+    img.addEventListener("load", () => {
+      const srcW = img.naturalWidth || 320;
+      const srcH = img.naturalHeight || 240;
+      const scale = Math.min(1, 320 / srcW, 240 / srcH);
+      const targetW = Math.max(1, Math.round(srcW * scale));
+      const targetH = Math.max(1, Math.round(srcH * scale));
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+      }
+      info.textContent = `Preview: ${srcW}x${srcH} (${formatBytes(f.size)})`;
+      URL.revokeObjectURL(url);
+    });
+    img.addEventListener("error", () => {
+      URL.revokeObjectURL(url);
+    });
+    img.src = url;
+  }
+
+  function canvasToBlobAsync(canvas, mime, quality) {
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), mime, quality);
+    });
+  }
+
+  async function shrinkImageForRf(file) {
+    const TARGET_BYTES = 6 * 1024;
+    const url = URL.createObjectURL(file);
+    let img;
+    try {
+      img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.addEventListener("load", () => resolve(image));
+        image.addEventListener("error", () => reject(new Error("Could not decode image")));
+        image.src = url;
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+
+    const srcW = img.naturalWidth || img.width || 320;
+    const srcH = img.naturalHeight || img.height || 240;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas 2D context unavailable");
+    }
+
+    const attempts = [
+      { maxW: 320, maxH: 240, qualities: [0.65, 0.55, 0.45, 0.35, 0.25] },
+      { maxW: 240, maxH: 180, qualities: [0.45, 0.35, 0.25] },
+      { maxW: 160, maxH: 120, qualities: [0.45, 0.35, 0.25] },
+    ];
+
+    let bestBlob = null;
+    for (const step of attempts) {
+      const scale = Math.min(1, step.maxW / srcW, step.maxH / srcH);
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+
+      // Try WebP first
+      for (const q of step.qualities) {
+        const blob = await canvasToBlobAsync(canvas, "image/webp", q);
+        if (blob && blob.type === "image/webp") {
+          if (!bestBlob || blob.size < bestBlob.size) {
+            bestBlob = blob;
+          }
+          if (blob.size <= TARGET_BYTES) {
+            return { blob, width: w, height: h };
+          }
+        }
+      }
+
+      // JPEG fallback on opaque background
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      for (const q of step.qualities) {
+        const blob = await canvasToBlobAsync(canvas, "image/jpeg", q);
+        if (blob) {
+          if (!bestBlob || blob.size < bestBlob.size) {
+            bestBlob = blob;
+          }
+          if (blob.size <= TARGET_BYTES) {
+            return { blob, width: w, height: h };
+          }
+        }
+      }
+    }
+
+    if (!bestBlob) {
+      throw new Error("Image compression failed");
+    }
+    return { blob: bestBlob, width: canvas.width, height: canvas.height };
+  }
+
+  async function handleShrinkComposerImage(mode) {
+    const isImgMode = mode === "image";
+    const origFile = isImgMode ? state.composerImageFile : state.composerFile;
+    if (!origFile || !isImageFile(origFile)) return;
+
+    const btn = isImgMode ? $("compImageShrinkBtn") : $("compFileShrinkBtn");
+    const statusEl = isImgMode ? $("compImageShrinkStatus") : $("compFileShrinkStatus");
+    const origSize = origFile.size;
+    btn.disabled = true;
+    btn.textContent = "Shrinking\u2026";
+    try {
+      const { blob } = await shrinkImageForRf(origFile);
+      let finalFile = origFile;
+      if (blob.size < origSize) {
+        const ext = blob.type === "image/webp" ? "webp" : "jpg";
+        const baseName = String(origFile.name || "photo").replace(/\.[^.]+$/, "") || "photo";
+        finalFile = new File([blob], `${baseName}-rf.${ext}`, {
+          type: blob.type,
+          lastModified: Date.now(),
+        });
+      }
+      const savedPct =
+        origSize > 0 ? Math.max(0, Math.round((1 - finalFile.size / origSize) * 100)) : 0;
+      const summary = `${formatKb(origSize)} KB -> ${formatKb(finalFile.size)} KB (${savedPct}% saved)`;
+
+      if (isImgMode) {
+        state.composerImageFile = finalFile;
+        $("compImageFileName").textContent = `${finalFile.name} (${formatBytes(finalFile.size)})`;
+        updateImagePreviewDims();
+      } else {
+        state.composerFile = finalFile;
+        $("compFileInfo").textContent = `${finalFile.name} (${formatBytes(finalFile.size)})`;
+        updateFileImagePreview();
+      }
+      statusEl.textContent = summary;
+      statusEl.hidden = false;
+      setComposerFeedback(`Photo shrunk: ${summary}`, false);
+    } catch (err) {
+      setComposerFeedback(`Shrink failed: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Shrink for RF (~4 KB)";
+    }
+  }
+
+  function updatePositionGridPreview() {
+    const lat = $("compLat").value;
+    const lon = $("compLon").value;
+    $("compGridPreview").textContent =
+      lat !== "" && lon !== "" ? toMaidenhead6(lat, lon) : "------";
+  }
+
+  function setComposerFeedback(msg, isError) {
+    const fb = $("compFeedback");
+    fb.textContent = msg || "";
+    fb.className = `feedback${isError ? " err" : msg ? " ok" : ""}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Voice Recording Helper (WAV via WebAudio or MediaRecorder fallback)
+  // ---------------------------------------------------------------------------
+  async function toggleVoiceRecording() {
+    const btn = $("compVoiceRecBtn");
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+      btn.textContent = "Record Mic";
+      btn.classList.remove("danger");
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setComposerFeedback("Microphone capture unavailable in this browser; pick an audio file.", true);
+      return;
+    }
+
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recChunks = [];
+      recStartTs = Date.now();
+      mediaRecorder = new MediaRecorder(mediaStream);
+      mediaRecorder.addEventListener("dataavailable", (e) => {
+        if (e.data && e.data.size > 0) recChunks.push(e.data);
+      });
+      mediaRecorder.addEventListener("stop", () => {
+        const mime = mediaRecorder.mimeType || "audio/webm";
+        const blob = new Blob(recChunks, { type: mime });
+        const durS = Math.max(0.1, (Date.now() - recStartTs) / 1000);
+        const ext = mime.includes("ogg") ? "ogg" : mime.includes("wav") ? "wav" : "webm";
+        state.composerVoiceBlob = blob;
+        state.composerVoiceFilename = `voice-${Date.now()}.${ext}`;
+        state.composerVoiceDurationS = durS;
+        const preview = $("compVoicePreview");
+        preview.src = URL.createObjectURL(blob);
+        preview.hidden = false;
+        $("compVoiceInfo").textContent = `Recorded ${durS.toFixed(1)}s (${formatBytes(blob.size)})`;
+        if (mediaStream) {
+          for (const tr of mediaStream.getTracks()) tr.stop();
+          mediaStream = null;
+        }
+      });
+      mediaRecorder.start();
+      btn.textContent = "Stop Recording";
+      btn.classList.add("danger");
+      setComposerFeedback("Recording microphone...", false);
+    } catch (err) {
+      setComposerFeedback(`Mic error: ${err.message}`, true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Composer Transmit
+  // ---------------------------------------------------------------------------
+  async function sendComposerMessage() {
+    const link = getSelectedComposerLink();
+    if (!link) {
+      setComposerFeedback("No link available.", true);
+      return;
+    }
+
+    const kind = state.composerKind;
+    const contactId = $("compContact").value || null;
+    const recipient = $("compRecipient").value.trim();
+    const mode = $("compMode").value || "";
+
+    $("compSendBtn").disabled = true;
+    setComposerFeedback(`Transmitting via ${link.link_id}...`, false);
+
+    try {
+      let resp;
+      if (kind === "text") {
+        const text = $("compText").value;
+        if (!text.trim()) {
+          throw new Error("Message text is empty");
+        }
+        resp = await apiFetch("/api/send", {
+          method: "POST",
+          json: {
+            link_id: link.link_id,
+            contact_id: contactId,
+            recipient,
+            mode,
+            kind: "text",
+            text,
+          },
+        });
+        $("compText").value = "";
+        updateComposerByteCounter();
+      } else if (kind === "position") {
+        const lat = parseFloat($("compLat").value);
+        const lon = parseFloat($("compLon").value);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+          throw new Error("Valid latitude and longitude are required");
+        }
+        const altRaw = $("compAlt").value.trim();
+        const alt_m = altRaw !== "" ? parseFloat(altRaw) : null;
+        resp = await apiFetch("/api/send", {
+          method: "POST",
+          json: {
+            link_id: link.link_id,
+            contact_id: contactId,
+            recipient,
+            mode,
+            kind: "position",
+            lat,
+            lon,
+            alt_m: Number.isFinite(alt_m) ? alt_m : null,
+            text: $("compPosComment").value.trim(),
+          },
+        });
+      } else if (kind === "image") {
+        const fd = new FormData();
+        fd.append("link_id", link.link_id);
+        if (contactId) fd.append("contact_id", contactId);
+        fd.append("recipient", recipient);
+        fd.append("mode", mode);
+        fd.append("kind", "image");
+        fd.append("text", $("compImageCaption").value.trim());
+        if (state.composerImageFile) {
+          fd.append("file", state.composerImageFile, state.composerImageFile.name);
+        }
+        resp = await apiFetch("/api/send", { method: "POST", body: fd });
+      } else if (kind === "file") {
+        if (!state.composerFile) {
+          throw new Error("Select a file to send");
+        }
+        const fd = new FormData();
+        fd.append("link_id", link.link_id);
+        if (contactId) fd.append("contact_id", contactId);
+        fd.append("recipient", recipient);
+        fd.append("mode", mode);
+        fd.append("kind", "file");
+        fd.append("text", $("compFileCaption").value.trim() || state.composerFile.name);
+        fd.append("file", state.composerFile, state.composerFile.name);
+        resp = await apiFetch("/api/send", { method: "POST", body: fd });
+      } else if (kind === "voice") {
+        if (!state.composerVoiceBlob) {
+          throw new Error("Record a voice clip or choose an audio file");
+        }
+        const fd = new FormData();
+        fd.append("link_id", link.link_id);
+        if (contactId) fd.append("contact_id", contactId);
+        fd.append("recipient", recipient);
+        fd.append("mode", mode);
+        fd.append("kind", "voice");
+        fd.append("file", state.composerVoiceBlob, state.composerVoiceFilename || "voice.wav");
+        resp = await apiFetch("/api/send", { method: "POST", body: fd });
+      }
+
+      if (resp && resp.envelope) {
+        upsertEnvelope(resp.envelope);
+        renderTimeline({ forceBottom: true });
+      } else {
+        await loadState();
+      }
+      setComposerFeedback("Transmitted / queued.", false);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        setComposerFeedback(`Send failed: ${err.message}`, true);
+      }
+    } finally {
+      updateComposerByteCounter();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Forward Modal (<dialog>) & Pre-Flight Compatibility Check
+  // ---------------------------------------------------------------------------
+  function openForwardModal(envelopeId) {
+    const env = state.envelopesById.get(envelopeId);
+    if (!env) return;
+    state.forwardingEnvelopeId = envelopeId;
+
+    const summary = $("fwdSummary");
+    clearNode(summary);
+    summary.appendChild(
+      el("div", {
+        textContent: `Source: ${env.link_id} (${env.link_kind}) · Kind: ${env.kind} · From: ${env.sender}`,
+      })
+    );
+    if (env.text) {
+      summary.appendChild(
+        el("div", {
+          textContent: `Body: ${env.text.slice(0, 140)}${env.text.length > 140 ? "..." : ""}`,
+        })
+      );
+    }
+
+    // Default to a different link if available
+    const fwdLink = $("fwdLink");
+    const other = state.links.find((l) => l.link_id !== env.link_id);
+    if (other) {
+      fwdLink.value = other.link_id;
+    }
+
+    $("fwdContact").value = "";
+    $("fwdRecipient").value = "";
+    $("fwdTruncate").checked = false;
+    $("fwdDeclassify").checked = false;
+    $("fwdError").hidden = true;
+    $("fwdError").textContent = "";
+
+    onForwardLinkChange();
+    $("forwardDialog").showModal();
+  }
+
+  function onForwardLinkChange() {
+    const link = state.linksById.get($("fwdLink").value);
+    const modeSel = $("fwdMode");
+    clearNode(modeSel);
+    if (link && link.capabilities.modes.length) {
+      for (const m of link.capabilities.modes) {
+        modeSel.appendChild(el("option", { value: m, textContent: m }));
+      }
+      if (link.mode && link.capabilities.modes.includes(link.mode)) {
+        modeSel.value = link.mode;
+      }
+      modeSel.disabled = false;
+    } else {
+      modeSel.appendChild(el("option", { value: "", textContent: "default" }));
+      modeSel.disabled = true;
+    }
+    evaluateForwardPreflight();
+  }
+
+  function onForwardContactChange() {
+    const cid = $("fwdContact").value;
+    if (!cid) return;
+    const c = state.contactsById.get(cid);
+    if (!c) return;
+    const link = state.linksById.get($("fwdLink").value);
+    const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
+    const matched =
+      link &&
+      endpoints.find(
+        (ep) => ep.link_id === link.link_id || ep.scheme === link.link_kind
+      );
+    if (matched) {
+      $("fwdRecipient").value = matched.address || "";
+    } else if (c.callsign) {
+      $("fwdRecipient").value = c.callsign;
+    }
+    evaluateForwardPreflight();
+  }
+
+  function evaluateForwardPreflight() {
+    const env = state.envelopesById.get(state.forwardingEnvelopeId);
+    const dstLink = state.linksById.get($("fwdLink").value);
+    const preBox = $("fwdPreflight");
+    clearNode(preBox);
+
+    if (!env || !dstLink) {
+      $("fwdConfirmBtn").disabled = true;
+      return;
+    }
+
+    const caps = dstLink.capabilities;
+    const srcLink = state.linksById.get(env.link_id);
+    const rawMeta = env.raw_meta || {};
+    let blocked = false;
+
+    const addItem = (level, text) => {
+      preBox.appendChild(
+        el("div", { className: `preflight-item ${level}`, textContent: text })
+      );
+    };
+
+    // 1. Self-loop check
+    if (dstLink.link_id === env.link_id) {
+      addItem("warn", "Warning: Target link is the same as source link.");
+    }
+
+    // 2. Hop count check
+    const hopInfo = parseLoopHop(env);
+    if (hopInfo.hop + 1 > 3) {
+      addItem("err", `Blocked: Hop count ${hopInfo.hop + 1} exceeds max relay limit (3).`);
+      blocked = true;
+    } else {
+      addItem("ok", `Loop tag hop ${hopInfo.hop + 1} / 3 permitted.`);
+    }
+
+    // 3. Kind compatibility
+    let targetKind = String(env.kind || "text").toLowerCase();
+    let candidateText = stripLoopPrefix(env.text || "");
+    if (!caps.kinds.includes(targetKind)) {
+      if (targetKind === "position" && caps.kinds.includes("text")) {
+        const pos = extractPosition(env);
+        candidateText = pos
+          ? `POS ${pos.lat.toFixed(5)},${pos.lon.toFixed(5)}${
+              pos.alt_m !== null ? ` alt=${pos.alt_m}m` : ""
+            }${candidateText ? " " + candidateText : ""}`
+          : candidateText;
+        targetKind = "text";
+        addItem("warn", `Position envelope will be converted to text for ${dstLink.link_id}.`);
+      } else {
+        addItem("err", `Blocked: ${dstLink.link_id} does not support kind "${targetKind}".`);
+        blocked = true;
+      }
+    } else {
+      addItem("ok", `Kind "${targetKind}" is supported by ${dstLink.link_id}.`);
+    }
+
+    // 4. Byte limit & truncation checkbox
+    const projectedBytes = utf8ByteLength(`[hl:00000000:${hopInfo.hop + 1}] ${candidateText}`);
+    const truncWrap = $("fwdTruncateWrap");
+    if (caps.max_text_bytes != null && projectedBytes > caps.max_text_bytes) {
+      truncWrap.hidden = false;
+      if ($("fwdTruncate").checked) {
+        addItem(
+          "warn",
+          `Text (${projectedBytes} B) exceeds ${caps.max_text_bytes} B — will be truncated.`
+        );
+      } else {
+        addItem(
+          "err",
+          `Exceeds ${caps.max_text_bytes} B UTF-8 limit (${projectedBytes} B). Check truncate to continue.`
+        );
+        blocked = true;
+      }
+    } else {
+      truncWrap.hidden = true;
+      $("fwdTruncate").checked = false;
+      if (caps.max_text_bytes != null) {
+        addItem("ok", `Payload fits byte budget (${projectedBytes} / ${caps.max_text_bytes} B).`);
+      }
+    }
+
+    // 5. Part-97 Regulatory Guardrail
+    const declassifyWrap = $("fwdDeclassifyWrap");
+    const isPart97 = caps.regulatory_domain === "amateur_part97";
+    const isRawEncrypted = Boolean(rawMeta.raw_encrypted || rawMeta.encrypted_payload);
+    const srcEncActive = Boolean(
+      rawMeta.encryption_active ||
+        (srcLink && srcLink.capabilities.encryption_active)
+    );
+
+    if (isPart97 && isRawEncrypted) {
+      declassifyWrap.hidden = true;
+      addItem("err", "HARD BLOCK: Raw encrypted payloads cannot be forwarded to Amateur Part-97.");
+      blocked = true;
+    } else if (isPart97 && srcEncActive) {
+      declassifyWrap.hidden = false;
+      if ($("fwdDeclassify").checked) {
+        addItem("warn", "Part-97 declassification confirmed for plaintext from encrypted link.");
+      } else {
+        addItem("err", "Part-97 confirm required: source link uses active encryption.");
+        blocked = true;
+      }
+    } else {
+      declassifyWrap.hidden = true;
+      $("fwdDeclassify").checked = false;
+      addItem(
+        "ok",
+        isPart97 ? "Part-97 regulatory check passed." : `Domain: ${caps.regulatory_domain}.`
+      );
+    }
+
+    $("fwdConfirmBtn").disabled = blocked;
+  }
+
+  async function submitForwardModal() {
+    const id = state.forwardingEnvelopeId;
+    if (!id) return;
+    const dstLinkId = $("fwdLink").value;
+    const errEl = $("fwdError");
+    errEl.hidden = true;
+    $("fwdConfirmBtn").disabled = true;
+
+    try {
+      const resp = await apiFetch(`/api/forward/${encodeURIComponent(id)}`, {
+        method: "POST",
+        json: {
+          dst_link_id: dstLinkId,
+          recipient: $("fwdRecipient").value.trim(),
+          mode: $("fwdMode").value || "",
+          truncate_text: $("fwdTruncate").checked,
+          confirm_declassify_to_amateur: $("fwdDeclassify").checked,
+          max_hops: 3,
+        },
+      });
+      if (resp && resp.envelope) {
+        upsertEnvelope(resp.envelope);
+        renderTimeline({ forceBottom: true });
+      } else {
+        await loadState();
+      }
+      $("forwardDialog").close();
+    } catch (err) {
+      const planErrors =
+        err && err.data && err.data.plan && Array.isArray(err.data.plan.errors)
+          ? err.data.plan.errors.filter(Boolean)
+          : [];
+      errEl.textContent = planErrors.length
+        ? planErrors.join("; ")
+        : (err && err.data && err.data.error) || err.message || "Forward failed";
+      errEl.hidden = false;
+      evaluateForwardPreflight();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // SSE Event Stream & Real-Time Updates
+  // ---------------------------------------------------------------------------
+  function closeSse() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    state.sseConnected = false;
+  }
+
+  function handleSsePayload(topicHint, rawEventData) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawEventData);
+    } catch (_err) {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+
+    const topic = parsed.topic || topicHint || "";
+    const payload =
+      "payload" in parsed && "topic" in parsed ? parsed.payload : parsed;
+
+    if (topic === "audio_spectrum" || topic === "audio.spectrum" || topic === "adapter.audio_spectrum" || topic === "rf_spectrum") {
+      handleAudioSpectrum(payload);
+      return;
+    }
+
+    if (topic === "sstv_scanline" || topic === "adapter.sstv_scanline" || topic === "sstv.scanline") {
+      handleSstvScanline(payload);
+      return;
+    }
+
+    if (topic === "envelope.rx" || topic === "envelope.tx" || topic === "envelope.updated" || topic === "envelope") {
+      const env = payload.envelope || payload;
+      if (env && env.id) {
+        clearMatchingLiveSstv(env);
+        upsertEnvelope(env);
+        renderTimeline();
+        if (String(env.kind || "").toLowerCase() === "position" || extractPosition(env)) {
+          renderRadar();
+        }
+      }
+      return;
+    }
+
+    if (topic === "envelope.status" || topic === "envelope_status") {
+      const id = payload.envelope_id || payload.id;
+      const existing = id ? state.envelopesById.get(id) : null;
+      if (existing) {
+        existing.status = payload.status || existing.status;
+        if (payload.rf_meta) {
+          existing.rf_meta = Object.assign({}, existing.rf_meta, payload.rf_meta);
+        }
+        if (payload.raw_meta) {
+          existing.raw_meta = Object.assign({}, existing.raw_meta, payload.raw_meta);
+        }
+        renderTimeline();
+      } else {
+        loadState().catch(() => {});
+      }
+      return;
+    }
+
+    if (topic === "peer" || topic === "peer.updated" || topic === "peer.seen") {
+      if (payload.link_id || payload.address) {
+        const idx = state.peers.findIndex(
+          (p) => p.link_id === payload.link_id && p.address === payload.address
+        );
+        if (idx >= 0) {
+          state.peers[idx] = Object.assign({}, state.peers[idx], payload);
+        } else {
+          state.peers.push(payload);
+        }
+        state.peers.sort((a, b) => (Number(b.last_seen) || 0) - (Number(a.last_seen) || 0));
+        renderRadar();
+      }
+      return;
+    }
+
+    if (topic.startsWith("rig.") || topic === "rig_state") {
+      const rg = payload.rig_group || "rig0";
+      if (payload.rig_state || payload.freq_hz !== undefined) {
+        state.rigs[rg] = Object.assign({}, state.rigs[rg] || {}, payload);
+        renderRigControls();
+        renderRigSwitchNotice(getSelectedComposerLink());
+      } else {
+        loadState().catch(() => {});
+      }
+      return;
+    }
+
+    if (topic === "link.state" || topic === "link.status" || topic === "link_status") {
+      const lid = payload.link_id;
+      if (lid && state.linksById.has(lid)) {
+        const cur = state.linksById.get(lid);
+        Object.assign(cur, payload);
+        if (payload.capabilities) {
+          cur.capabilities = normalizeCaps(payload.capabilities);
+        }
+        renderLinkBusPills();
+        if ($("compLink").value === lid) {
+          onComposerLinkChange();
+        }
+      } else {
+        loadState().catch(() => {});
+      }
+      return;
+    }
+
+    if (topic === "relay_event" || topic === "relay.forwarded" || topic === "relay.blocked") {
+      const action =
+        payload.action || (topic === "relay.blocked" ? "blocked" : "forwarded");
+      const entry = Object.assign({ action }, payload);
+      if (!entry.audit_id || !state.relayAudit.some((r) => r.audit_id === entry.audit_id)) {
+        state.relayAudit.unshift(entry);
+        if (state.relayAudit.length > 50) {
+          state.relayAudit.length = 50;
+        }
+      }
+      const route = `${entry.src_link_id || "?"} -> ${entry.dst_link_id || "?"}`;
+      const reason = entry.reason ? ` (${entry.reason})` : "";
+      setComposerFeedback(`Relay ${action}: ${route}${reason}`, action === "blocked");
+      return;
+    }
+
+    if (
+      topic.startsWith("contact.") ||
+      topic === "system.resync_required" ||
+      topic === "resync_required" ||
+      topic === "sandbox.impairments"
+    ) {
+      loadState().catch(() => {});
+    }
+  }
+
+  function connectSse() {
+    closeSse();
+    if (state.authRequired) return;
+
+    const es = new EventSource("/api/events");
+    eventSource = es;
+
+    es.addEventListener("open", () => {
+      state.sseConnected = true;
+      renderTopBar();
+      if (sseHasOpenedOnce) {
+        loadState().catch(() => {});
+      }
+      sseHasOpenedOnce = true;
+    });
+
+    es.addEventListener("error", () => {
+      state.sseConnected = false;
+      renderTopBar();
+      // Probe auth status to detect 401 expiry cleanly
+      fetch("/api/state", { credentials: "same-origin" })
+        .then((r) => {
+          if (r.status === 401) {
+            showAuthModal();
+          }
+        })
+        .catch(() => {});
+    });
+
+    es.onmessage = (ev) => handleSsePayload("message", ev.data);
+
+    const namedTopics = [
+      "envelope",
+      "envelope_status",
+      "peer",
+      "rig_state",
+      "sstv_scanline",
+      "audio_spectrum",
+      "audio.spectrum",
+      "adapter.audio_spectrum",
+      "link_status",
+      "relay_event",
+      "resync_required",
+      "envelope.rx",
+      "envelope.tx",
+      "envelope.status",
+      "envelope.updated",
+      "adapter.sstv_scanline",
+      "sstv.scanline",
+      "rig.state",
+      "rig.status",
+      "rig.freq",
+      "rig.profile",
+      "rig.ptt",
+      "link.state",
+      "link.status",
+      "peer.seen",
+      "peer.updated",
+      "contact.created",
+      "contact.updated",
+      "contact.deleted",
+      "sandbox.impairments",
+      "relay.forwarded",
+      "relay.blocked",
+      "system.resync_required",
+    ];
+    for (const topic of namedTopics) {
+      es.addEventListener(topic, (ev) => handleSsePayload(topic, ev.data));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Render & Event Wiring
+  // ---------------------------------------------------------------------------
+  function renderAll() {
+    renderTopBar();
+    populateLinkDropdowns();
+    populateContactDropdowns();
+    renderScopeAndSidebar();
+    renderRadar();
+    onComposerLinkChange();
+    renderTimeline();
+  }
+
+  function wireEvents() {
+    $("themeBtn").addEventListener("click", cycleTheme);
+
+    $("sandboxBtn").addEventListener("click", () => {
+      $("sandboxDrawer").hidden = !$("sandboxDrawer").hidden;
+    });
+    $("sandboxCloseBtn").addEventListener("click", () => {
+      $("sandboxDrawer").hidden = true;
+    });
+
+    // Sandbox sliders live readouts
+    $("impSnr").addEventListener("input", () => {
+      $("impSnrVal").textContent = `${$("impSnr").value} dB`;
+    });
+    $("impFadeDepth").addEventListener("input", () => {
+      $("impFadeDepthVal").textContent = `${$("impFadeDepth").value} dB`;
+    });
+    $("impFadeRate").addEventListener("input", () => {
+      $("impFadeRateVal").textContent = `${Number($("impFadeRate").value).toFixed(1)} Hz`;
+    });
+    $("impDropPct").addEventListener("input", () => {
+      $("impDropPctVal").textContent = `${$("impDropPct").value}%`;
+    });
+
+    const applyImpairments = async (payload) => {
+      try {
+        const res = await apiFetch("/api/sandbox/impair", {
+          method: "POST",
+          json: payload,
+        });
+        if (res && res.impairments) {
+          state.impairments = res.impairments;
+        } else {
+          state.impairments = payload;
+        }
+        renderSandboxImpairments();
+        setComposerFeedback("Sandbox impairments updated.", false);
+      } catch (err) {
+        setComposerFeedback(`Impairments error: ${err.message}`, true);
+      }
+    };
+
+    $("impApplyBtn").addEventListener("click", () => {
+      applyImpairments({
+        snr_db: Number($("impSnr").value),
+        fade_depth_db: Number($("impFadeDepth").value),
+        fade_hz: Number($("impFadeRate").value),
+        drop_pct: Number($("impDropPct").value),
+      });
+    });
+
+    $("impResetBtn").addEventListener("click", () => {
+      applyImpairments({
+        snr_db: 40,
+        fade_depth_db: 0,
+        fade_hz: 0,
+        drop_pct: 0,
+      });
+    });
+
+    // 1-click Sim RX buttons
+    $("simButtons").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-sim]");
+      if (!btn) return;
+      const scenario = btn.dataset.sim;
+      btn.disabled = true;
+      try {
+        await apiFetch("/api/sandbox/simulate", {
+          method: "POST",
+          json: { action: scenario },
+        });
+        setComposerFeedback(`Simulated ${scenario}.`, false);
+      } catch (err) {
+        setComposerFeedback(`Sim error: ${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Rig profile selector
+    $("rigProfileSelect").addEventListener("change", async () => {
+      const profileId = $("rigProfileSelect").value;
+      if (!profileId) return;
+      const rig = getPrimaryRig();
+      const rigGroup = (rig && rig.rig_group) || "rig0";
+      try {
+        await apiFetch("/api/rig/profile", {
+          method: "POST",
+          json: { profile_id: profileId, rig_group: rigGroup },
+        });
+        await loadState();
+      } catch (err) {
+        setComposerFeedback(`Rig profile error: ${err.message}`, true);
+      }
+    });
+
+    // Inline frequency tune form
+    $("freqTuneForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const freqHz = parseFreqInput($("freqInput").value);
+      if (!freqHz) {
+        setComposerFeedback("Invalid frequency (use Hz, kHz, or MHz).", true);
+        return;
+      }
+      const rig = getPrimaryRig();
+      const rigGroup = (rig && rig.rig_group) || "rig0";
+      try {
+        await apiFetch("/api/rig/freq", {
+          method: "POST",
+          json: { freq_hz: freqHz, rig_group: rigGroup },
+        });
+        $("freqInput").value = "";
+        await loadState();
+      } catch (err) {
+        setComposerFeedback(`Tune error: ${err.message}`, true);
+      }
+    });
+
+    // Scope filters
+    $("scopeFilters").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-scope]");
+      if (!btn) return;
+      state.scope = btn.dataset.scope;
+      if (state.scope === "all") {
+        state.filterLinkId = null;
+        state.filterContactId = null;
+      }
+      renderScopeAndSidebar();
+      renderLinkBusPills();
+      renderTimeline();
+    });
+
+    $("clearFilterBtn").addEventListener("click", () => {
+      state.scope = "all";
+      state.filterLinkId = null;
+      state.filterContactId = null;
+      renderScopeAndSidebar();
+      renderLinkBusPills();
+      renderTimeline();
+    });
+
+    // Contact editor
+    $("toggleContactFormBtn").addEventListener("click", () => {
+      $("contactEditor").hidden = !$("contactEditor").hidden;
+    });
+    $("ceCancelBtn").addEventListener("click", () => {
+      $("contactEditor").hidden = true;
+    });
+    $("contactEditor").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const displayName = $("ceName").value.trim();
+      if (!displayName) return;
+      const addr = $("ceAddress").value.trim();
+      const endpoints = addr
+        ? [
+            {
+              scheme: $("ceScheme").value,
+              address: addr,
+              link_id: $("ceLinkId").value || null,
+            },
+          ]
+        : [];
+      try {
+        await apiFetch("/api/contacts", {
+          method: "POST",
+          json: {
+            display_name: displayName,
+            callsign: $("ceCallsign").value.trim() || null,
+            preferred_link_id: $("cePreferredLink").value || null,
+            notes: $("ceNotes").value.trim(),
+            endpoints,
+          },
+        });
+        $("contactEditor").reset();
+        $("contactEditor").hidden = true;
+        await loadState();
+      } catch (err) {
+        setComposerFeedback(`Contact save error: ${err.message}`, true);
+      }
+    });
+
+    // Timeline controls
+    $("timelineSearch").addEventListener("input", () => {
+      state.searchQuery = $("timelineSearch").value;
+      renderTimeline();
+    });
+    $("refreshBtn").addEventListener("click", () => {
+      loadState().catch(() => {});
+    });
+    $("jumpLatestBtn").addEventListener("click", () => {
+      const feed = $("timeline");
+      feed.scrollTop = feed.scrollHeight;
+      $("jumpLatestBtn").hidden = true;
+    });
+    $("timeline").addEventListener("scroll", () => {
+      const feed = $("timeline");
+      const dist = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+      $("jumpLatestBtn").hidden = dist < 80;
+    });
+
+    // Composer controls
+    $("compContact").addEventListener("change", onComposerContactChange);
+    $("compLink").addEventListener("change", onComposerLinkChange);
+    $("compMode").addEventListener("change", async () => {
+      const link = getSelectedComposerLink();
+      if (!link) return;
+      const mode = $("compMode").value;
+      try {
+        const res = await apiFetch(`/api/links/${encodeURIComponent(link.link_id)}/mode`, {
+          method: "POST",
+          json: { mode },
+        });
+        link.mode = mode;
+        if (res && res.capabilities) {
+          link.capabilities = normalizeCaps(res.capabilities);
+        }
+        onComposerLinkChange();
+      } catch (err) {
+        setComposerFeedback(`Mode error: ${err.message}`, true);
+      }
+    });
+
+    $("kindTabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-kind]");
+      if (!btn || btn.disabled) return;
+      setComposerKind(btn.dataset.kind);
+    });
+
+    $("compText").addEventListener("input", updateComposerByteCounter);
+    $("compText").addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        sendComposerMessage();
+      }
+    });
+    $("compImageCaption").addEventListener("input", updateComposerByteCounter);
+
+    $("compImagePickBtn").addEventListener("click", () => $("compImageFile").click());
+    $("compImageFile").addEventListener("change", () => {
+      const f = $("compImageFile").files && $("compImageFile").files[0];
+      state.composerImageFile = f || null;
+      $("compImageFileName").textContent = f
+        ? `${f.name} (${formatBytes(f.size)})`
+        : "No image selected (SSTV sends test pattern if empty)";
+      const isImg = isImageFile(f);
+      $("compImageShrinkBtn").hidden = !isImg;
+      $("compImageShrinkStatus").hidden = !isImg;
+      $("compImageShrinkStatus").textContent = isImg ? `Size: ${formatKb(f.size)} KB` : "";
+      updateImagePreviewDims();
+    });
+    $("compImageShrinkBtn").addEventListener("click", () => handleShrinkComposerImage("image"));
+
+    $("compFilePickBtn").addEventListener("click", () => $("compFileInput").click());
+    $("compFileInput").addEventListener("change", () => {
+      const f = $("compFileInput").files && $("compFileInput").files[0];
+      state.composerFile = f || null;
+      $("compFileInfo").textContent = f
+        ? `${f.name} (${formatBytes(f.size)})`
+        : "No file selected";
+      const isImg = isImageFile(f);
+      $("compFileShrinkBtn").hidden = !isImg;
+      $("compFileShrinkStatus").hidden = !isImg;
+      $("compFileShrinkStatus").textContent = isImg ? `Size: ${formatKb(f.size)} KB` : "";
+      updateFileImagePreview();
+    });
+    $("compFileShrinkBtn").addEventListener("click", () => handleShrinkComposerImage("file"));
+
+    $("compLat").addEventListener("input", updatePositionGridPreview);
+    $("compLon").addEventListener("input", updatePositionGridPreview);
+    $("compStationPosBtn").addEventListener("click", () => {
+      if (state.station.latitude != null && state.station.longitude != null) {
+        $("compLat").value = String(state.station.latitude);
+        $("compLon").value = String(state.station.longitude);
+        updatePositionGridPreview();
+      } else {
+        setComposerFeedback("No station latitude/longitude configured.", true);
+      }
+    });
+    $("compGpsBtn").addEventListener("click", () => {
+      if (!navigator.geolocation) {
+        setComposerFeedback("Browser geolocation unavailable.", true);
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          $("compLat").value = pos.coords.latitude.toFixed(5);
+          $("compLon").value = pos.coords.longitude.toFixed(5);
+          if (pos.coords.altitude != null) {
+            $("compAlt").value = String(Math.round(pos.coords.altitude));
+          }
+          updatePositionGridPreview();
+        },
+        (err) => {
+          setComposerFeedback(`GPS error: ${err.message}`, true);
+        }
+      );
+    });
+
+    $("compVoiceRecBtn").addEventListener("click", toggleVoiceRecording);
+    $("compVoicePickBtn").addEventListener("click", () => $("compVoiceFile").click());
+    $("compVoiceFile").addEventListener("change", () => {
+      const f = $("compVoiceFile").files && $("compVoiceFile").files[0];
+      if (!f) return;
+      state.composerVoiceBlob = f;
+      state.composerVoiceFilename = f.name;
+      const preview = $("compVoicePreview");
+      preview.src = URL.createObjectURL(f);
+      preview.hidden = false;
+      $("compVoiceInfo").textContent = `${f.name} (${formatBytes(f.size)})`;
+    });
+
+    $("compSendBtn").addEventListener("click", sendComposerMessage);
+
+    // Forward dialog
+    $("fwdCloseBtn").addEventListener("click", () => $("forwardDialog").close());
+    $("fwdCancelBtn").addEventListener("click", () => $("forwardDialog").close());
+    $("fwdLink").addEventListener("change", onForwardLinkChange);
+    $("fwdContact").addEventListener("change", onForwardContactChange);
+    $("fwdTruncate").addEventListener("change", evaluateForwardPreflight);
+    $("fwdDeclassify").addEventListener("change", evaluateForwardPreflight);
+    $("fwdConfirmBtn").addEventListener("click", submitForwardModal);
+
+    // Auth dialog
+    $("authForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const token = $("authTokenInput").value.trim();
+      if (!token) return;
+      const errEl = $("authError");
+      errEl.hidden = true;
+      try {
+        await apiFetch("/api/auth/login", {
+          method: "POST",
+          json: { token, pin: token },
+        });
+        state.authRequired = false;
+        $("authTokenInput").value = "";
+        $("authDialog").close();
+        await loadState();
+        connectSse();
+      } catch (err) {
+        errEl.textContent = err.message || "Invalid credentials";
+        errEl.hidden = false;
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bootstrap
+  // ---------------------------------------------------------------------------
+  async function init() {
+    let savedTheme = "dusk";
+    try {
+      savedTheme = localStorage.getItem(THEME_STORAGE_KEY) || "dusk";
+    } catch (_err) {
+      // Ignore storage failures.
+    }
+    applyTheme(savedTheme);
+    wireEvents();
+    renderRadar();
+
+    try {
+      await loadState();
+      connectSse();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        setComposerFeedback(`Initial load failed: ${err.message}`, true);
+        connectSse();
+      }
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

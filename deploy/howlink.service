@@ -1,0 +1,31 @@
+[Unit]
+Description=HOWLINK Amateur Radio and Off-Grid Communications Workbench
+After=network-online.target sound.target
+Wants=network-online.target
+# Uncomment if running a local rigctld.service for shared CAT/PTT control:
+# After=rigctld.service
+# Wants=rigctld.service
+
+[Service]
+Type=simple
+User=howlink
+Group=howlink
+SupplementaryGroups=audio dialout
+WorkingDirectory=/opt/howlink
+Environment=HOWLINK_CONFIG=/etc/howlink/howlink.toml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/howlink/.venv/bin/howlink --config /etc/howlink/howlink.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=10
+MemoryHigh=300M
+MemoryMax=500M
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/howlink
+
+[Install]
+WantedBy=multi-user.target
