@@ -3,162 +3,341 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>HOWLINK</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <title>howlink</title>
+  <link rel="stylesheet" href="static/style.css">
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Rig & Radio Bus Bar -->
+  <div class="wrap">
+    <!-- Single-Row Appliance Header -->
     <header class="topbar">
-      <div class="topbar-row">
-        <h1 class="brand">HOWLINK</h1>
-        <span class="callsign-pill" id="stationCallsign">N0CALL</span>
-        <span class="grid-pill" id="stationGrid"></span>
-        <span class="pill reconnecting" id="sseStatus">
-          <span class="dot warn" id="sseDot"></span>
-          <span id="sseStatusText">RECONNECTING</span>
-        </span>
-        <span class="pill sandbox" id="sandboxBadge" hidden>SANDBOX</span>
-        <div class="topbar-controls">
-          <a class="btn-link small" id="exportAdifLink" href="/api/export/adif" download="howlink-logbook.adi">Export ADIF</a>
-          <button type="button" id="sandboxBtn" hidden>Impairments</button>
-          <button type="button" id="themeBtn">Theme: Dusk</button>
-        </div>
+      <h1 class="brand">howlink</h1>
+      <span class="call" id="stationCallsign" title="Local station callsign">N0CALL</span>
+      <div class="vfo-pill" id="vfoPill" title="Live VFO telemetry">
+        <span class="vfo-freq" id="vfoFreq">---.--- MHz</span>
+        <span class="vfo-mode" id="vfoMode">--</span>
+        <span class="vfo-sep" aria-hidden="true">&middot;</span>
+        <span class="vfo-ptt" id="vfoPtt">RX</span>
+        <span class="vfo-sep" aria-hidden="true">&middot;</span>
+        <span class="vfo-smeter" id="vfoSMeter">S0</span>
       </div>
-
-      <div class="rig-strip">
-        <label class="inline-field">
-          <span>Rig Profile</span>
-          <select id="rigProfileSelect" aria-label="Shared Rig Profile"></select>
-        </label>
-
-        <div class="vfo-pill" id="vfoPill" title="Live VFO telemetry">
-          <span class="vfo-freq" id="vfoFreq">---.--- MHz</span>
-          <span class="vfo-mode" id="vfoMode">--</span>
-          <span class="vfo-ptt" id="vfoPtt">RX</span>
-          <span class="vfo-smeter" id="vfoSMeter">S0</span>
-          <span class="vfo-owner" id="vfoOwner">idle</span>
-        </div>
-
-        <form class="freq-form" id="freqTuneForm">
-          <input
-            type="text"
-            id="freqInput"
-            placeholder="14.230 MHz"
-            aria-label="Tune VFO frequency"
-            title="Enter Hz (14230000), kHz (14230k), or MHz (14.230)"
-          >
-          <button type="submit" id="freqTuneBtn">Tune</button>
-        </form>
-
-        <div class="link-bus" id="linkBusPills" aria-label="Radio and mesh links"></div>
-      </div>
-
-      <div class="waterfall-strip" id="waterfallStrip">
-        <div class="waterfall-meta">
-          <span class="waterfall-title">RF Waterfall</span>
-          <span class="waterfall-readout">
-            <span>Peak</span>
-            <b id="wfPeakHz">--- Hz</b>
-            <b id="wfPeakDb">-- dBFS</b>
-          </span>
-          <span class="hint" id="wfSource">64-bin · waiting for audio</span>
-        </div>
-        <div class="waterfall-plot">
-          <div class="waterfall-canvas-wrap">
-            <canvas
-              class="waterfall-canvas"
-              id="waterfallCanvas"
-              width="256"
-              height="64"
-              aria-label="Live 64-bin RF spectrum waterfall"
-            ></canvas>
-            <span class="waterfall-sync-marker" title="1200 Hz sync marker" aria-hidden="true"></span>
-          </div>
-          <div class="waterfall-axis" aria-hidden="true">
-            <span class="wf-tick wf-tick-300">300 Hz</span>
-            <span class="wf-tick wf-tick-1200">1200 Hz</span>
-            <span class="wf-tick wf-tick-1900">1900 Hz</span>
-            <span class="wf-tick wf-tick-3000">3000 Hz</span>
-          </div>
-        </div>
+      <button type="button" class="pill warn" id="simWarnBtn" hidden>SIMULATOR LOSS ACTIVE &mdash; RESET</button>
+      <span class="pill reconnecting" id="sseStatus">
+        <span class="dot warn" id="sseDot"></span>
+        <span id="sseStatusText">RECONNECTING</span>
+      </span>
+      <div class="hdr-right">
+        <a class="btn-link" id="exportAdifLink" href="api/export/adif" download="howlink-logbook.adi">Export ADIF</a>
+        <button type="button" id="themeBtn">Theme: Dusk</button>
+        <button type="button" id="toggleDrawerBtn" aria-expanded="false" aria-controls="drawer">Radio / Sim</button>
+        <div class="spec" id="spec"></div>
       </div>
     </header>
 
-    <!-- Sandbox Impairments Drawer -->
-    <section class="sandbox-drawer" id="sandboxDrawer" hidden>
-      <div class="sandbox-head">
-        <span class="pill sandbox">SANDBOX RF CHANNEL</span>
-        <span class="hint">Adjust simulated RF channel impairments or inject RX traffic</span>
-        <div class="topbar-controls">
-          <button type="button" class="small" id="impResetBtn">Reset Clean</button>
-          <button type="button" class="small" id="impApplyBtn">Apply</button>
-          <button type="button" class="small" id="sandboxCloseBtn">Close</button>
-        </div>
+    <!-- Peers & Links Bar -->
+    <div class="peers-bar" id="peersBar" aria-label="Links and heard stations">
+      <div class="link-bus" id="linkBusPills"></div>
+      <span class="peers-divider" aria-hidden="true"></span>
+      <div class="peers" id="peers">
+        <span class="empty">Listening for stations...</span>
       </div>
+      <button type="button" class="small" id="clearFilterBtn" hidden>Clear Filter</button>
+    </div>
 
-      <div class="sandbox-grid">
-        <label class="knob">
-          <span class="knob-top"><span>SNR (dB)</span><b id="impSnrVal">20 dB</b></span>
-          <input type="range" id="impSnr" min="-10" max="40" step="1" value="20">
-        </label>
-        <label class="knob">
-          <span class="knob-top"><span>QSB Fade Depth</span><b id="impFadeDepthVal">0 dB</b></span>
-          <input type="range" id="impFadeDepth" min="0" max="30" step="1" value="0">
-        </label>
-        <label class="knob">
-          <span class="knob-top"><span>QSB Fade Rate</span><b id="impFadeRateVal">0.0 Hz</b></span>
-          <input type="range" id="impFadeRate" min="0" max="3" step="0.1" value="0">
-        </label>
-        <label class="knob">
-          <span class="knob-top"><span>Drop %</span><b id="impDropPctVal">0%</b></span>
-          <input type="range" id="impDropPct" min="0" max="80" step="1" value="0">
-        </label>
-      </div>
-
-      <div class="sim-actions" id="simButtons">
-        <span class="hint">Sim RX:</span>
-        <button type="button" class="small" data-sim="sstv_rx">SSTV RX</button>
-        <button type="button" class="small" data-sim="aprs_beacon">APRS Beacon</button>
-        <button type="button" class="small" data-sim="crowcall_rx">CrowCall RX</button>
-        <button type="button" class="small" data-sim="mesh_rx">Mesh RX</button>
-        <button type="button" class="small" data-sim="js8_rx">JS8 RX</button>
-        <button type="button" class="small" data-sim="fldigi_rx">Fldigi RX</button>
-        <button type="button" class="small" data-sim="fastbw_video">Sim FastBW Video (3f)</button>
-        <button type="button" class="small" data-sim="aprs_wx">Sim APRS WX</button>
-      </div>
-    </section>
-
-    <!-- Main Workspace -->
-    <div class="workspace">
-      <!-- Left Sidebar: Scope Filters & Contact Book -->
-      <aside class="sidebar">
+    <!-- 2 -> 3 Column Field-Appliance Layout -->
+    <div class="layout" id="layout">
+      <!-- Left Column: Voice PTT & Message/Media Composer -->
+      <aside class="compose" id="compose">
+        <!-- Card 1: Voice PTT & Tactical Check-In -->
         <section class="card">
-          <h2 class="card-title">Scope</h2>
-          <div class="scope-tabs" id="scopeFilters">
-            <button type="button" class="small active" data-scope="all">All Traffic</button>
-            <button type="button" class="small" data-scope="links">Links</button>
-            <button type="button" class="small" data-scope="contacts">Contacts</button>
+          <div class="card-head">
+            <h2 class="lab">Voice PTT &amp; Tactical Check-In</h2>
+            <span class="hint-inline" id="voiceLinkBadge"></span>
           </div>
-          <div class="link-filter-list" id="linkFilterBar" hidden></div>
-          <div class="active-filter-bar" id="activeFilterBar" hidden>
-            <span id="activeFilterLabel"></span>
-            <button type="button" class="small" id="clearFilterBtn">Clear</button>
+
+          <div class="quickrow" id="macroBar" role="group" aria-label="Tactical quick macros">
+            <button type="button" class="primary" data-macro="checkin_ok" id="macroCheckinBtn">Check-In OK</button>
+            <button type="button" data-macro="cq_call" id="macroCqBtn">CQ</button>
+            <button type="button" class="danger-solid" data-macro="need_help_sos" id="macroSosBtn">! SOS</button>
+            <button type="button" id="ics213OpenBtn">ICS-213 Form</button>
+          </div>
+
+          <div class="ptt-row">
+            <button type="button" id="rec">Hold or Tap to Record</button>
+            <button type="button" id="recCancelBtn" class="danger" hidden>Cancel</button>
+          </div>
+          <div class="meter" aria-hidden="true"><i id="lvl"></i></div>
+
+          <div class="ptt-fallbacks">
+            <div class="filepick" id="mobRec" hidden>
+              <input type="file" id="mobAudio" accept="audio/*" capture="microphone">
+              <label for="mobAudio">Record via Phone Mic</label>
+            </div>
+            <div class="filepick">
+              <input type="file" id="compVoiceFile" accept="audio/*">
+              <label for="compVoiceFile">Send Audio File</label>
+              <span class="fname" id="compVoiceInfo"></span>
+            </div>
+          </div>
+
+          <div class="hint" id="pttNote">Hold for push-to-talk, or quick tap to lock recording.</div>
+        </section>
+
+        <!-- Card 2: Send Message / Media -->
+        <section class="card" id="composerCard">
+          <div class="card-head">
+            <h2 class="lab">Send Message / Media</h2>
+            <span class="hint-inline" id="compCapsSummary"></span>
+          </div>
+
+          <div class="composer-grid">
+            <label class="field-label">
+              <span>Target Contact</span>
+              <select id="compContact"></select>
+            </label>
+            <label class="field-label">
+              <span>Recipient / Addr</span>
+              <input type="text" id="compRecipient" placeholder="CQ or ^all or address">
+            </label>
+            <label class="field-label">
+              <span>Link</span>
+              <select id="compLink"></select>
+            </label>
+            <label class="field-label">
+              <span>Mode</span>
+              <select id="compMode"></select>
+            </label>
+          </div>
+
+          <div class="notice-banner" id="rigSwitchNotice" hidden></div>
+
+          <div class="kind-tabs" id="kindTabs" role="tablist" aria-label="Message kind">
+            <button type="button" class="small active" data-kind="text" role="tab">Text</button>
+            <button type="button" class="small" data-kind="image" role="tab">Image / SSTV</button>
+            <button type="button" class="small" data-kind="file" role="tab">File</button>
+            <button type="button" class="small" data-kind="position" role="tab">Position</button>
+          </div>
+
+          <!-- Text Panel -->
+          <div class="kind-panel" id="panelText" data-kind-panel="text">
+            <textarea id="compText" placeholder="Message text (Ctrl+Enter to transmit)..."></textarea>
+            <div class="byte-row" id="byteRow">
+              <span>UTF-8 payload size</span>
+              <span id="byteCounter">0 bytes</span>
+            </div>
+          </div>
+
+          <!-- Image / SSTV Panel -->
+          <div class="kind-panel" id="panelImage" data-kind-panel="image" hidden>
+            <div class="row">
+              <input type="file" id="compImageFile" accept="image/*" hidden>
+              <button type="button" class="small" id="compImagePickBtn">Choose Image</button>
+              <button type="button" class="small primary" id="compImageShrinkBtn" hidden>Shrink for RF (~4 KB)</button>
+              <span class="hint shrink-status" id="compImageShrinkStatus" hidden></span>
+            </div>
+            <div class="hint" id="compImageFileName">No image selected (SSTV sends test pattern if empty)</div>
+            <div class="row video-stream-row">
+              <button type="button" class="small primary" id="compVideoStartBtn">Stream FastBW Video</button>
+              <button type="button" class="small danger-solid" id="compVideoStopBtn" disabled>Stop Video</button>
+            </div>
+            <div class="hint" id="compVideoStatus">Idle (64x48 grayscale, 3 frames/batch)</div>
+            <div class="sstv-wrap">
+              <canvas class="sstv-canvas" id="compImagePreview" width="160" height="120"></canvas>
+              <span class="hint" id="compImageInfo"></span>
+            </div>
+            <input type="text" id="compImageCaption" placeholder="Optional caption or SSTV label...">
+            <div class="byte-row" id="imageByteRow">
+              <span>Caption UTF-8 size</span>
+              <span id="imageByteCounter">0 bytes</span>
+            </div>
+          </div>
+
+          <!-- File Panel -->
+          <div class="kind-panel" id="panelFile" data-kind-panel="file" hidden>
+            <div class="row">
+              <input type="file" id="compFileInput" hidden>
+              <button type="button" class="small" id="compFilePickBtn">Choose File</button>
+              <button type="button" class="small primary" id="compFileShrinkBtn" hidden>Shrink for RF (~4 KB)</button>
+              <span class="hint shrink-status" id="compFileShrinkStatus" hidden></span>
+            </div>
+            <div class="hint" id="compFileInfo">No file selected</div>
+            <div class="sstv-wrap" id="compFilePreviewWrap" hidden>
+              <canvas class="sstv-canvas" id="compFilePreview" width="160" height="120"></canvas>
+              <span class="hint" id="compFilePreviewInfo"></span>
+            </div>
+            <input type="text" id="compFileCaption" placeholder="Optional file description...">
+          </div>
+
+          <!-- Position Panel -->
+          <div class="kind-panel" id="panelPosition" data-kind-panel="position" hidden>
+            <div class="composer-grid">
+              <label class="field-label">
+                <span>Latitude</span>
+                <input type="number" step="0.00001" id="compLat" placeholder="41.71478">
+              </label>
+              <label class="field-label">
+                <span>Longitude</span>
+                <input type="number" step="0.00001" id="compLon" placeholder="-72.72726">
+              </label>
+              <label class="field-label">
+                <span>Altitude (m)</span>
+                <input type="number" step="1" id="compAlt" placeholder="0">
+              </label>
+              <div class="field-label">
+                <span>Maidenhead</span>
+                <span class="pill env-pos-grid" id="compGridPreview">------</span>
+              </div>
+            </div>
+            <div class="row">
+              <button type="button" class="small" id="compGpsBtn">Use Browser GPS</button>
+              <button type="button" class="small" id="compStationPosBtn">Use Station Coords</button>
+            </div>
+            <input type="text" id="compPosComment" placeholder="Position beacon comment...">
+          </div>
+
+          <div class="hint" id="voiceOnlyNotice" hidden>Selected link is voice-only. Use the Voice PTT card above to transmit.</div>
+
+          <div class="composer-footer">
+            <button type="button" class="primary" id="compSendBtn">Transmit</button>
+            <span class="feedback" id="compFeedback"></span>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Column: Hero Traffic Feed -->
+      <main class="traffic">
+        <section class="card traffic-card" id="timelineCard">
+          <div class="timeline-head">
+            <h2 class="lab">Traffic</h2>
+            <span class="pill scope-pill" id="timelineScopeLabel">All Traffic</span>
+            <span class="hint-inline" id="timelineCount">0 messages</span>
+            <div class="search-wrap">
+              <input type="search" id="timelineSearch" placeholder="Search text or callsign...">
+              <button type="button" class="small" id="jumpLatestBtn" hidden>Latest</button>
+              <button type="button" class="small" id="refreshBtn">Refresh</button>
+            </div>
+          </div>
+          <div class="timeline-feed" id="timeline">
+            <div class="empty">Nothing heard yet.</div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Collapsible Right Drawer (hidden by default) -->
+      <aside class="drawer" id="drawer" hidden>
+        <!-- Rig, VFO & Live 64-Bin RF Waterfall -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="lab">Rig, VFO &amp; RF Waterfall</h2>
+            <span class="hint-inline" id="drawerVfoOwner">idle</span>
+          </div>
+
+          <label class="field-label">
+            <span>Rig Profile</span>
+            <select id="rigProfileSelect" aria-label="Shared Rig Profile"></select>
+          </label>
+
+          <form class="freq-form" id="freqTuneForm">
+            <input
+              type="text"
+              id="freqInput"
+              placeholder="14.230 MHz"
+              aria-label="Tune VFO frequency"
+              title="Enter Hz (14230000), kHz (14230k), or MHz (14.230)"
+            >
+            <button type="submit" class="small" id="freqTuneBtn">Tune</button>
+          </form>
+
+          <div class="vfo-readout">
+            <span class="vfo-freq" id="drawerVfoFreq">---.--- MHz</span>
+            <span class="vfo-mode" id="drawerVfoMode">--</span>
+            <span class="vfo-ptt" id="drawerVfoPtt">RX</span>
+            <span class="vfo-smeter" id="drawerVfoSMeter">S0</span>
+          </div>
+
+          <div class="waterfall-plot">
+            <div class="waterfall-meta-row">
+              <span>Peak <b id="wfPeakHz">--- Hz</b> <b id="wfPeakDb">-- dBFS</b></span>
+              <span id="wfSource">64-bin &middot; waiting</span>
+            </div>
+            <div class="waterfall-canvas-wrap">
+              <canvas
+                class="waterfall-canvas"
+                id="waterfallCanvas"
+                width="256"
+                height="64"
+                aria-label="Live 64-bin RF spectrum waterfall"
+              ></canvas>
+              <span class="waterfall-sync-marker" title="1200 Hz sync marker" aria-hidden="true"></span>
+            </div>
+            <div class="waterfall-axis" aria-hidden="true">
+              <span class="wf-tick wf-tick-300">300</span>
+              <span class="wf-tick wf-tick-1200">1200 Hz</span>
+              <span class="wf-tick wf-tick-1900">1900</span>
+              <span class="wf-tick wf-tick-3000">3000</span>
+            </div>
           </div>
         </section>
 
+        <!-- Sandbox Channel Simulator -->
+        <section class="card sandbox-card" id="sandboxCard" hidden>
+          <div class="card-head">
+            <h2 class="lab">Sandbox Channel Simulator</h2>
+            <span class="badge-mini p97">SANDBOX</span>
+          </div>
+
+          <label class="knob">
+            <span>SNR</span>
+            <input type="range" id="impSnr" min="-10" max="40" step="1" value="20">
+            <b id="impSnrVal">20 dB</b>
+          </label>
+          <label class="knob">
+            <span>Fade Depth</span>
+            <input type="range" id="impFadeDepth" min="0" max="30" step="1" value="0">
+            <b id="impFadeDepthVal">0 dB</b>
+          </label>
+          <label class="knob">
+            <span>Fade Rate</span>
+            <input type="range" id="impFadeRate" min="0" max="3" step="0.1" value="0">
+            <b id="impFadeRateVal">0.0 Hz</b>
+          </label>
+          <label class="knob">
+            <span>Drop %</span>
+            <input type="range" id="impDropPct" min="0" max="80" step="1" value="0">
+            <b id="impDropPctVal">0%</b>
+          </label>
+
+          <div class="row sandbox-btns">
+            <button type="button" class="small primary" id="impApplyBtn">Apply</button>
+            <button type="button" class="small" id="impResetBtn">Reset Clean</button>
+          </div>
+
+          <div class="sim-label">Inject Sim RX</div>
+          <div class="sim-grid" id="simButtons">
+            <button type="button" class="small" data-sim="sstv_rx">SSTV RX</button>
+            <button type="button" class="small" data-sim="fastbw_video">FastBW Video</button>
+            <button type="button" class="small" data-sim="aprs_wx">APRS WX</button>
+            <button type="button" class="small" data-sim="aprs_beacon">APRS Beacon</button>
+            <button type="button" class="small" data-sim="crowcall_rx">CrowCall RX</button>
+            <button type="button" class="small" data-sim="mesh_rx">Mesh RX</button>
+            <button type="button" class="small" data-sim="js8_rx">JS8 RX</button>
+            <button type="button" class="small" data-sim="fldigi_rx">Fldigi RX</button>
+          </div>
+        </section>
+
+        <!-- Tactical Bearing & Range Radar -->
         <section class="card" id="radarCard">
-          <div class="sidebar-head">
-            <h2 class="card-title">Tactical Radar</h2>
-            <span class="hint" id="radarRangeLabel">No fixes</span>
+          <div class="card-head">
+            <h2 class="lab">Tactical Radar</h2>
+            <span class="hint-inline" id="radarRangeLabel">No fixes</span>
           </div>
           <div class="radar-wrap" id="radarPlotWrap"></div>
-          <div class="radar-readout hint" id="radarReadout">Hover or click a target for bearing &amp; range</div>
+          <div class="hint" id="radarReadout">Hover or click a target for bearing &amp; range</div>
         </section>
 
+        <!-- Contact Book -->
         <section class="card">
-          <div class="sidebar-head">
-            <h2 class="card-title">Contact Book</h2>
+          <div class="card-head">
+            <h2 class="lab">Contact Book</h2>
             <button type="button" class="small primary" id="toggleContactFormBtn">+ Contact</button>
           </div>
 
@@ -190,173 +369,26 @@
           </form>
 
           <div class="contact-list" id="contactList">
-            <div class="empty-note">No contacts saved.</div>
+            <div class="empty">No contacts saved.</div>
           </div>
+        </section>
+
+        <!-- Live Monospace Ether Log -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="lab">Ether Log</h2>
+            <button type="button" class="small" id="clearEtherBtn">Clear</button>
+          </div>
+          <div id="ether" role="log" aria-live="polite"></div>
         </section>
       </aside>
-
-      <!-- Center Workspace: Timeline & Composer -->
-      <main class="center">
-        <section class="card" id="timelineCard">
-          <div class="timeline-head">
-            <h2 class="card-title">Timeline</h2>
-            <span class="pill" id="timelineScopeLabel">All Traffic</span>
-            <span class="hint" id="timelineCount">0 messages</span>
-            <div class="search-wrap">
-              <input type="search" id="timelineSearch" placeholder="Filter text or callsign...">
-              <button type="button" class="small" id="jumpLatestBtn" hidden>Latest</button>
-              <button type="button" class="small" id="refreshBtn">Refresh</button>
-            </div>
-          </div>
-          <div class="timeline-feed" id="timeline">
-            <div class="empty-note">Waiting for traffic...</div>
-          </div>
-        </section>
-
-        <section class="card" id="composerCard">
-          <div class="sidebar-head">
-            <h2 class="card-title">Composer</h2>
-            <span class="hint" id="compCapsSummary"></span>
-          </div>
-
-          <div class="macro-bar" id="macroBar" role="group" aria-label="Tactical quick macros">
-            <span class="hint macro-label">Quick Macros:</span>
-            <button type="button" class="small primary" data-macro="checkin_ok" id="macroCheckinBtn">Check-In OK</button>
-            <button type="button" class="small" data-macro="cq_call" id="macroCqBtn">CQ</button>
-            <button type="button" class="small danger-solid" data-macro="need_help_sos" id="macroSosBtn">! SOS</button>
-            <button type="button" class="small" id="ics213OpenBtn">ICS-213 Form</button>
-          </div>
-
-          <div class="composer-grid">
-            <label class="field-label">
-              <span>Target Contact</span>
-              <select id="compContact"></select>
-            </label>
-            <label class="field-label">
-              <span>Recipient / Address</span>
-              <input type="text" id="compRecipient" placeholder="CQ or ^all or address">
-            </label>
-            <label class="field-label">
-              <span>Link</span>
-              <select id="compLink"></select>
-            </label>
-            <label class="field-label">
-              <span>Mode</span>
-              <select id="compMode"></select>
-            </label>
-          </div>
-
-          <div class="notice-banner" id="rigSwitchNotice" hidden></div>
-
-          <div class="kind-tabs" id="kindTabs">
-            <button type="button" class="small active" data-kind="text">Text</button>
-            <button type="button" class="small" data-kind="image">Image</button>
-            <button type="button" class="small" data-kind="file">File</button>
-            <button type="button" class="small" data-kind="position">Position</button>
-            <button type="button" class="small" data-kind="voice">Voice</button>
-          </div>
-
-          <!-- Text Panel -->
-          <div class="kind-panel" id="panelText" data-kind-panel="text">
-            <textarea id="compText" placeholder="Message text (Ctrl+Enter to transmit)..."></textarea>
-            <div class="byte-row" id="byteRow">
-              <span>UTF-8 payload size</span>
-              <span id="byteCounter">0 bytes</span>
-            </div>
-          </div>
-
-          <!-- Image / SSTV Panel -->
-          <div class="kind-panel" id="panelImage" data-kind-panel="image" hidden>
-            <div class="topbar-row">
-              <input type="file" id="compImageFile" accept="image/*" hidden>
-              <button type="button" class="small" id="compImagePickBtn">Choose Image</button>
-              <button type="button" class="small primary" id="compImageShrinkBtn" hidden>Shrink for RF (~4 KB)</button>
-              <span class="hint shrink-status" id="compImageShrinkStatus" hidden></span>
-              <span class="hint" id="compImageFileName">No image selected (SSTV sends test pattern if empty)</span>
-            </div>
-            <div class="topbar-row video-stream-row">
-              <button type="button" class="small primary" id="compVideoStartBtn">Stream FastBW Video</button>
-              <button type="button" class="small danger-solid" id="compVideoStopBtn" disabled>Stop Video</button>
-              <span class="hint" id="compVideoStatus">Idle (64x48 grayscale, 3 frames/batch)</span>
-            </div>
-            <div class="sstv-wrap">
-              <canvas class="sstv-canvas" id="compImagePreview" width="160" height="120"></canvas>
-              <span class="hint" id="compImageInfo"></span>
-            </div>
-            <input type="text" id="compImageCaption" placeholder="Optional caption or SSTV label...">
-            <div class="byte-row" id="imageByteRow">
-              <span>Caption UTF-8 size</span>
-              <span id="imageByteCounter">0 bytes</span>
-            </div>
-          </div>
-
-          <!-- File Panel -->
-          <div class="kind-panel" id="panelFile" data-kind-panel="file" hidden>
-            <div class="topbar-row">
-              <input type="file" id="compFileInput" hidden>
-              <button type="button" class="small" id="compFilePickBtn">Choose File</button>
-              <button type="button" class="small primary" id="compFileShrinkBtn" hidden>Shrink for RF (~4 KB)</button>
-              <span class="hint shrink-status" id="compFileShrinkStatus" hidden></span>
-              <span class="hint" id="compFileInfo">No file selected</span>
-            </div>
-            <div class="sstv-wrap" id="compFilePreviewWrap" hidden>
-              <canvas class="sstv-canvas" id="compFilePreview" width="160" height="120"></canvas>
-              <span class="hint" id="compFilePreviewInfo"></span>
-            </div>
-            <input type="text" id="compFileCaption" placeholder="Optional file description...">
-          </div>
-
-          <!-- Position Panel -->
-          <div class="kind-panel" id="panelPosition" data-kind-panel="position" hidden>
-            <div class="composer-grid">
-              <label class="field-label">
-                <span>Latitude</span>
-                <input type="number" step="0.00001" id="compLat" placeholder="41.71478">
-              </label>
-              <label class="field-label">
-                <span>Longitude</span>
-                <input type="number" step="0.00001" id="compLon" placeholder="-72.72726">
-              </label>
-              <label class="field-label">
-                <span>Altitude (m)</span>
-                <input type="number" step="1" id="compAlt" placeholder="0">
-              </label>
-              <div class="field-label">
-                <span>Maidenhead 6-Char</span>
-                <span class="pill env-pos-grid" id="compGridPreview">------</span>
-              </div>
-            </div>
-            <div class="topbar-row">
-              <button type="button" class="small" id="compGpsBtn">Use Browser GPS</button>
-              <button type="button" class="small" id="compStationPosBtn">Use Station Coords</button>
-            </div>
-            <input type="text" id="compPosComment" placeholder="Position beacon comment...">
-          </div>
-
-          <!-- Voice Panel -->
-          <div class="kind-panel" id="panelVoice" data-kind-panel="voice" hidden>
-            <div class="topbar-row">
-              <button type="button" class="primary" id="compVoiceRecBtn">Record Mic</button>
-              <input type="file" id="compVoiceFile" accept="audio/*" hidden>
-              <button type="button" class="small" id="compVoicePickBtn">Choose Audio File</button>
-              <span class="hint" id="compVoiceInfo">No voice recording</span>
-            </div>
-            <audio id="compVoicePreview" class="env-audio" controls hidden></audio>
-          </div>
-
-          <div class="composer-footer">
-            <button type="button" class="primary" id="compSendBtn">Transmit</button>
-            <span class="feedback" id="compFeedback"></span>
-          </div>
-        </section>
-      </main>
     </div>
   </div>
 
   <!-- Forward Modal -->
   <dialog id="forwardDialog">
     <div class="dialog-head">
-      <h2 class="card-title">Forward Envelope</h2>
+      <h2 class="lab">Forward Envelope</h2>
       <button type="button" class="small" id="fwdCloseBtn">Close</button>
     </div>
     <div class="dialog-body">
@@ -408,7 +440,7 @@
   <!-- ICS-213 General Message Modal -->
   <dialog id="ics213Dialog">
     <div class="dialog-head">
-      <h2 class="card-title">ICS-213 General Message</h2>
+      <h2 class="lab">ICS-213 General Message</h2>
       <button type="button" class="small" id="ics213CloseBtn">Close</button>
     </div>
     <form class="dialog-body" id="ics213Form">
@@ -463,10 +495,10 @@
   <!-- Auth Login Modal -->
   <dialog id="authDialog">
     <div class="dialog-head">
-      <h2 class="card-title">Station Authentication Required</h2>
+      <h2 class="lab">Station Authentication Required</h2>
     </div>
     <form class="dialog-body" id="authForm">
-      <p class="hint">Enter operator token or PIN to unlock HOWLINK.</p>
+      <p class="hint">Enter operator token or PIN to unlock howlink.</p>
       <input
         type="password"
         id="authTokenInput"
@@ -481,6 +513,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js"></script>
+  <script src="static/app.js"></script>
 </body>
 </html>

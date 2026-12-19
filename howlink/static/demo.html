@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HOWLINK · dual-station demo</title>
+  <meta name="description" content="Live two-station HOWLINK demo linking ALPHA and BRAVO across CrowCall, Reticulum/LXMF, Meshtastic, APRS, APRS-IS, fldigi, JS8Call, and SSTV.">
+  <link rel="stylesheet" href="/static/demo.css">
+</head>
+<body>
+  <header class="masthead">
+    <span class="brand">HOWLINK</span>
+    <span class="subtitle">Dual-station radio &amp; mesh workbench · ALPHA &amp; BRAVO</span>
+    <span class="status-pill" id="demoStatus">connecting...</span>
+  </header>
+
+  <div class="subbar">
+    <div class="guide">
+      Two live stations (<b>ALPHA</b> and <b>BRAVO</b>) wired together over paired
+      <code>SimAudioChannel</code> audio and shared in-process buses for
+      <code>crowcall0</code>, <code>lxmf0</code>, <code>meshtastic0</code>,
+      <code>aprs0</code>, <code>aprs_is0</code>, <code>fldigi0</code>,
+      <code>js80</code>, and <code>sstv0</code> (<code>fastbw</code>).
+      Send text, position, or SSTV frames from one pane and watch them decode in the other.
+      Open the <b>Radio / Sim</b> drawer on either station to adjust SNR, QSB fading, drop %, or delay.
+    </div>
+    <div class="controls" role="group" aria-label="Station layout">
+      <button type="button" class="btn active" data-view="split" aria-pressed="true">Side-by-side</button>
+      <button type="button" class="btn" data-view="alpha" aria-pressed="false">ALPHA</button>
+      <button type="button" class="btn" data-view="bravo" aria-pressed="false">BRAVO</button>
+      <span class="sep" aria-hidden="true"></span>
+      <a class="btn" href="/alpha/" target="_blank" rel="noopener">ALPHA ↗</a>
+      <a class="btn" href="/bravo/" target="_blank" rel="noopener">BRAVO ↗</a>
+    </div>
+  </div>
+
+  <main class="stage" id="stage">
+    <section class="pane pane-alpha">
+      <div class="pane-bar">
+        <span class="tag">STATION ALPHA</span>
+        <span>ALPHA-10 · !a1b2c3d4 · FN31pr · shared demo buses</span>
+        <a href="/alpha/" target="_blank" rel="noopener">Open full tab ↗</a>
+      </div>
+      <iframe src="/alpha/?embed=1" title="HOWLINK station ALPHA" allow="microphone; camera"></iframe>
+    </section>
+
+    <section class="pane pane-bravo">
+      <div class="pane-bar">
+        <span class="tag">STATION BRAVO</span>
+        <span>BRAVO-10 · !b2c3d4e5 · FN42ab · shared demo buses</span>
+        <a href="/bravo/" target="_blank" rel="noopener">Open full tab ↗</a>
+      </div>
+      <iframe src="/bravo/?embed=1" title="HOWLINK station BRAVO" allow="microphone; camera"></iframe>
+    </section>
+  </main>
+
+  <script src="/static/demo.js"></script>
+</body>
+</html>

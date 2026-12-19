@@ -19,12 +19,14 @@ from urllib.parse import urlparse
 from flask import (
     Flask,
     Response,
+    has_request_context,
     jsonify,
     request,
     send_from_directory,
     session,
     stream_with_context,
 )
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.exceptions import HTTPException
 
 from . import __version__
@@ -56,6 +58,30 @@ STRICT_CSP = (
     "base-uri 'none'; "
     "frame-ancestors 'none'"
 )
+
+STRICT_EMBED_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'"
+)
+
+
+class _SubpathSessionInterface(SecureCookieSessionInterface):
+    """Scope session cookies to WSGI SCRIPT_NAME when mounted under a subpath."""
+
+    def get_cookie_path(self, app: Flask) -> str:
+        explicit = app.config.get("SESSION_COOKIE_PATH")
+        if explicit:
+            return str(explicit)
+        if has_request_context() and request.script_root:
+            return request.script_root
+        return super().get_cookie_path(app)
 
 ARTIFACT_CSP = "default-src 'none'; sandbox"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -130,6 +156,8 @@ def create_app(
     auth_token: str | None = None,
     static_dir: str | Path | None = None,
     heartbeat_s: float = _HEARTBEAT_S,
+    allow_embed: bool = False,
+    cookie_path: str | None = None,
 ) -> Flask:
     """Create the Flask application serving HOWLINK's REST API, SSE stream, and UI."""
     resolved_static = (
@@ -143,6 +171,7 @@ def create_app(
         static_folder=str(resolved_static),
         static_url_path="/static",
     )
+    app.session_interface = _SubpathSessionInterface()
 
     eff_token = auth_token.strip() if isinstance(auth_token, str) and auth_token.strip() else None
     auth_required = eff_token is not None
@@ -151,6 +180,7 @@ def create_app(
         SECRET_KEY=secret_bytes,
         MAX_CONTENT_LENGTH=_MAX_BYTES_SANDBOX if sandbox else _MAX_BYTES_DEFAULT,
         SESSION_COOKIE_NAME="howlink_session",
+        SESSION_COOKIE_PATH=cookie_path if cookie_path else None,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Strict",
         SESSION_COOKIE_SECURE=False,
@@ -214,9 +244,11 @@ def create_app(
     @app.after_request
     def _security_headers(resp: Response) -> Response:
         if "Content-Security-Policy" not in resp.headers:
-            resp.headers["Content-Security-Policy"] = STRICT_CSP
+            resp.headers["Content-Security-Policy"] = (
+                STRICT_EMBED_CSP if allow_embed else STRICT_CSP
+            )
         resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN" if allow_embed else "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
         return resp
 
@@ -1129,4 +1161,4 @@ def create_app(
     return app
 
 
-__all__ = ["ARTIFACT_CSP", "STRICT_CSP", "create_app"]
+__all__ = ["ARTIFACT_CSP", "STRICT_CSP", "STRICT_EMBED_CSP", "create_app"]

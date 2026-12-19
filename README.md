@@ -16,7 +16,15 @@ cd howlink
 uv sync
 ```
 
-Run the self-contained sandbox to try the console without radio hardware or external daemons:
+Run the dual-station split-screen demo to launch two interconnected stations (`ALPHA` and `BRAVO`) side by side without radio hardware or external daemons:
+
+```bash
+uv run howlink --demo --host 127.0.0.1 --port 8080
+```
+
+Open `http://127.0.0.1:8080` to view `ALPHA` (`/alpha/`) and `BRAVO` (`/bravo/`) in a split layout with `Side-by-side`, `ALPHA`, `BRAVO`, and new-tab buttons. Both stations share in-process simulated buses for `crowcall0`, `lxmf0`, `meshtastic0`, `aprs0`, `aprs_is0`, `fldigi0` (peer-linked mock servers), `js80`, and a paired bidirectional `SimAudioChannel` for `sstv0` (`fastbw`), with pre-seeded cross-contacts between `ALPHA` and `BRAVO`. Use the **Radio / Sim** drawer on either station to adjust SNR, QSB fading, packet drop, and delay, and inspect sent and received traffic in the Ether Log.
+
+To run a single-station sandbox instead:
 
 ```bash
 uv run howlink --sandbox
@@ -191,7 +199,8 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| `howlink/cli.py` | CLI entrypoint (`serve`, `adapters`), config loading, and signal handling. |
+| `howlink/cli.py` | CLI entrypoint (`serve`, `adapters`, `--demo`, `--sandbox`), config loading, and signal handling. |
+| `howlink/demo.py` | Dual-station `ALPHA`/`BRAVO` demo wiring paired `SimAudioChannel` audio, shared simulated buses, and `DispatcherMiddleware` routes. |
 | `howlink/config.py` | TOML/JSON configuration dataclasses and CLI override validation. |
 | `howlink/models.py` | `Envelope`, `Contact`, `ContactEndpoint`, `Artifact`, `PeerInfo`, `AdapterCapabilities`, `RigProfile`, `RigState`, `RelayRule`, UUIDv7 `new_id()`, and address normalization. |
 | `howlink/store.py` | SQLite WAL + FTS5 persistence (`Store`) and content-addressed `ArtifactStore` with size quotas. |

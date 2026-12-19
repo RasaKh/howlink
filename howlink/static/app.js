@@ -1,19 +1,32 @@
 "use strict";
 
 (function () {
+  const BASE = location.pathname.replace(/\/+$/, "");
+  const api = (p) => BASE + (String(p).startsWith("/") ? p : "/" + p);
+
+  if (new URLSearchParams(location.search).get("embed") === "1") {
+    document.body.classList.add("embed");
+  }
+
   const THEMES = [
     { id: "dusk", label: "Theme: Dusk" },
     { id: "daylight", label: "Theme: Daylight" },
     { id: "night", label: "Theme: Night Red" },
   ];
   const THEME_STORAGE_KEY = "howlink.theme";
-  const ALL_KINDS = ["text", "image", "file", "position", "voice"];
+  const COMPOSE_KINDS = ["text", "image", "file", "position"];
+  const CLEAN_IMPAIRMENTS = {
+    snr_db: 20,
+    fade_depth_db: 0,
+    fade_hz: 0,
+    drop_pct: 0,
+  };
   const textEncoder = new TextEncoder();
 
   const state = {
     station: { callsign: "N0CALL", ssid: 0, grid: "", latitude: null, longitude: null },
     sandbox: false,
-    impairments: { snr_db: 20, fade_depth_db: 0, fade_hz: 0, drop_pct: 0 },
+    impairments: { snr_db: 24, fade_depth_db: 0, fade_hz: 0, drop_pct: 0 },
     profiles: [],
     rigs: {},
     links: [],
@@ -24,16 +37,13 @@
     envelopesById: new Map(),
     peers: [],
     relayAudit: [],
-    scope: "all",
     filterLinkId: null,
     filterContactId: null,
+    filterPeer: null,
     searchQuery: "",
     composerKind: "text",
     composerImageFile: null,
     composerFile: null,
-    composerVoiceBlob: null,
-    composerVoiceFilename: "",
-    composerVoiceDurationS: null,
     forwardingEnvelopeId: null,
     sseConnected: false,
     authRequired: false,
@@ -45,12 +55,19 @@
   const liveSstvFrames = new Map();
   let waterfallLut = null;
   let eventSource = null;
-  let sseReconnectTimer = null;
   let sseHasOpenedOnce = false;
-  let mediaRecorder = null;
-  let mediaStream = null;
-  let recChunks = [];
-  let recStartTs = 0;
+  let lastRigSignature = "";
+
+  // Hybrid Voice PTT recorder state
+  let pttRecorder = null;
+  let pttStream = null;
+  let pttAudioCtx = null;
+  let pttAnalyser = null;
+  let pttRaf = null;
+  let pttChunks = [];
+  let pttDownAt = 0;
+  let pttLatched = false;
+  let pttCancelled = false;
 
   // Live FastBW slow-scan video streamer state
   let fastbwStreaming = false;
@@ -61,7 +78,7 @@
   let fastbwFrameCount = 0;
 
   // ---------------------------------------------------------------------------
-  // Safe DOM helpers (zero HTML-string injection)
+  // Safe DOM helpers (pure DOM APIs only)
   // ---------------------------------------------------------------------------
   function $(id) {
     return document.getElementById(id);
@@ -144,6 +161,43 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Live Monospace Ether Log
+  // ---------------------------------------------------------------------------
+  function logEther(cls, text) {
+    const box = $("ether");
+    if (!box) return;
+    const stamp = new Date().toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const entry = el("div", {
+      className: cls || "sys",
+      textContent: `${stamp}  ${text}`,
+    });
+    box.appendChild(entry);
+    while (box.childElementCount > 150) {
+      box.firstChild.remove();
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function summarizeEnvelopeForLog(env) {
+    const link = env.link_id || "?";
+    const mode = env.mode ? `/${env.mode}` : "";
+    const kind = String(env.kind || "text").toLowerCase();
+    const party =
+      String(env.direction || "rx").toLowerCase() === "tx"
+        ? `-> ${env.recipient || "broadcast"}`
+        : `from ${env.sender || "?"}`;
+    const body = env.text
+      ? ` "${String(env.text).replace(/\s+/g, " ").slice(0, 48)}"`
+      : "";
+    return `${link}${mode} ${kind} ${party}${body}`;
+  }
+
+  // ---------------------------------------------------------------------------
   // Formatting & Radio Math Helpers
   // ---------------------------------------------------------------------------
   function utf8ByteLength(str) {
@@ -191,12 +245,32 @@
     });
   }
 
+  function formatRelativeAge(tsSeconds) {
+    const sec = Number(tsSeconds);
+    if (!Number.isFinite(sec) || sec <= 0) return "";
+    const age = Math.max(0, Math.floor(Date.now() / 1000 - sec));
+    if (age < 60) return `${age}s ago`;
+    if (age < 3600) return `${Math.floor(age / 60)}m ago`;
+    return `${Math.floor(age / 3600)}h ago`;
+  }
+
   function formatBytes(n) {
     const v = Number(n);
     if (!Number.isFinite(v) || v < 0) return "";
     if (v < 1024) return `${v} B`;
     if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
     return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatKb(bytes) {
+    return (Number(bytes) / 1024).toFixed(1);
+  }
+
+  function ownStationCall() {
+    const st = state.station || {};
+    const call = st.callsign || "N0CALL";
+    const ssid = Number(st.ssid || 0);
+    return ssid > 0 ? `${call}-${ssid}` : call;
   }
 
   function toMaidenhead6(lat, lon) {
@@ -296,10 +370,6 @@
     return /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(file.name || ""));
   }
 
-  function formatKb(bytes) {
-    return (Number(bytes) / 1024).toFixed(1);
-  }
-
   function stripLoopPrefix(text) {
     return String(text || "").replace(/^\[hl:[0-9a-fA-F]{8}:\d+\]\s*/, "");
   }
@@ -336,6 +406,42 @@
     };
   }
 
+  function isSandboxLossActive() {
+    if (!state.sandbox) return false;
+    const imp = state.impairments || {};
+    const snrLow =
+      imp.snr_db !== null &&
+      imp.snr_db !== undefined &&
+      Number.isFinite(Number(imp.snr_db)) &&
+      Number(imp.snr_db) < 12;
+    const fadeOn = Number(imp.fade_depth_db || 0) > 0;
+    const dropOn = Number(imp.drop_pct || 0) > 0;
+    return snrLow || fadeOn || dropOn;
+  }
+
+  function resolveVoiceLink() {
+    const selected = getSelectedComposerLink();
+    if (selected && selected.capabilities.kinds.includes("voice")) {
+      return selected;
+    }
+    const isUp = (l) => {
+      const s = String(l.status || "").toLowerCase();
+      return s === "connected" || s === "active" || s === "ready";
+    };
+    const voiceLinks = state.links.filter((l) => l.capabilities.kinds.includes("voice"));
+    if (!voiceLinks.length) return null;
+    const preferredKinds = ["crowcall", "lxmf"];
+    const upPreferred = voiceLinks.find(
+      (l) => preferredKinds.includes(String(l.link_kind || "").toLowerCase()) && isUp(l)
+    );
+    if (upPreferred) return upPreferred;
+    const anyPreferred = voiceLinks.find((l) =>
+      preferredKinds.includes(String(l.link_kind || "").toLowerCase())
+    );
+    if (anyPreferred) return anyPreferred;
+    return voiceLinks.find(isUp) || voiceLinks[0];
+  }
+
   // ---------------------------------------------------------------------------
   // Theme Persistence
   // ---------------------------------------------------------------------------
@@ -360,6 +466,17 @@
     const idx = THEMES.findIndex((t) => t.id === cur);
     const next = THEMES[(idx + 1) % THEMES.length];
     applyTheme(next.id);
+  }
+
+  function toggleDrawer(forceOpen) {
+    const drawer = $("drawer");
+    const layout = $("layout");
+    const btn = $("toggleDrawerBtn");
+    const nextOpen = typeof forceOpen === "boolean" ? forceOpen : drawer.hidden;
+    drawer.hidden = !nextOpen;
+    layout.classList.toggle("drawer-open", nextOpen);
+    btn.classList.toggle("active", nextOpen);
+    btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
   }
 
   // ---------------------------------------------------------------------------
@@ -389,7 +506,7 @@
     $("authTokenInput").focus();
   }
 
-  async function apiFetch(url, options) {
+  async function apiFetch(path, options) {
     const opts = Object.assign({ credentials: "same-origin" }, options || {});
     const method = String(opts.method || "GET").toUpperCase();
     const headers = new Headers(opts.headers || {});
@@ -403,6 +520,7 @@
     }
     opts.headers = headers;
 
+    const url = /^https?:\/\//i.test(path) ? path : api(path);
     const res = await fetch(url, opts);
     if (res.status === 401) {
       showAuthModal();
@@ -514,6 +632,39 @@
     });
   }
 
+  function notePeerFromEnvelope(env) {
+    if (!env || String(env.direction || "").toLowerCase() !== "rx") return;
+    const addr = String(env.sender || "").trim();
+    if (!addr) return;
+    const own = ownStationCall().toUpperCase();
+    const ownBase = String((state.station && state.station.callsign) || "").toUpperCase();
+    if (addr.toUpperCase() === own || addr.toUpperCase() === ownBase) return;
+    const ts = Number(env.ts) || Date.now() / 1000;
+    const snr = env.rf_meta && env.rf_meta.snr_db != null ? env.rf_meta.snr_db : null;
+    const existing = state.peers.find(
+      (p) =>
+        String(p.address || "").toUpperCase() === addr.toUpperCase() &&
+        (!env.link_id || p.link_id === env.link_id)
+    );
+    if (existing) {
+      if (ts >= (Number(existing.last_seen) || 0)) {
+        existing.last_seen = ts;
+      }
+      if (snr !== null) {
+        existing.snr_db = snr;
+      }
+    } else {
+      state.peers.push({
+        link_id: env.link_id || "",
+        address: addr,
+        display_name: addr,
+        last_seen: ts,
+        snr_db: snr,
+      });
+    }
+    state.peers.sort((a, b) => (Number(b.last_seen) || 0) - (Number(a.last_seen) || 0));
+  }
+
   async function loadState() {
     const [data, msgRes] = await Promise.all([
       apiFetch("/api/state"),
@@ -546,7 +697,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Rendering: Top Rig & Radio Bus Bar
+  // Rendering: Single-Row Header, Peers Bar & Spec Readout
   // ---------------------------------------------------------------------------
   function getPrimaryRig() {
     const keys = Object.keys(state.rigs);
@@ -554,12 +705,35 @@
     return state.rigs.rig0 || state.rigs[keys[0]];
   }
 
-  function renderTopBar() {
+  function renderSpec() {
+    const specEl = $("spec");
+    if (!specEl) return;
     const st = state.station || {};
-    const call = st.callsign || "N0CALL";
-    const ssid = Number(st.ssid || 0);
-    $("stationCallsign").textContent = ssid > 0 ? `${call}-${ssid}` : call;
-    $("stationGrid").textContent = st.grid ? `[${st.grid}]` : "";
+    const grid = st.grid ? st.grid : "";
+    const linkCount = state.links.length;
+    const modeTag = state.sandbox ? "sandbox" : "live";
+    const line1Parts = [grid, `${linkCount} link${linkCount === 1 ? "" : "s"}`, modeTag].filter(Boolean);
+
+    const rig = getPrimaryRig();
+    const rs = (rig && rig.rig_state) || rig || {};
+    const owner = (rig && rig.active_adapter_id) || rs.owner_id || rs.state || "idle";
+    const heard = state.peers.length;
+    const line2 = `${owner} · ${heard} heard`;
+
+    clearNode(specEl);
+    specEl.append(
+      document.createTextNode(line1Parts.join(" · ")),
+      document.createElement("br"),
+      document.createTextNode(line2)
+    );
+  }
+
+  function renderTopBar() {
+    const call = ownStationCall();
+    $("stationCallsign").textContent = call;
+    if (!document.hidden) {
+      document.title = `howlink · ${call}`;
+    }
 
     const ssePill = $("sseStatus");
     const sseDot = $("sseDot");
@@ -574,15 +748,213 @@
       sseText.textContent = "RECONNECTING";
     }
 
-    $("sandboxBadge").hidden = !state.sandbox;
-    $("sandboxBtn").hidden = !state.sandbox;
-    if (!state.sandbox) {
-      $("sandboxDrawer").hidden = true;
-    }
+    const lossActive = isSandboxLossActive();
+    $("simWarnBtn").hidden = !lossActive;
+    $("toggleDrawerBtn").classList.toggle("impair-alert", lossActive);
+
+    $("sandboxCard").hidden = !state.sandbox;
 
     renderRigControls();
-    renderLinkBusPills();
+    renderSpec();
     renderSandboxImpairments();
+  }
+
+  function renderRigControls() {
+    const rig = getPrimaryRig();
+    const rs = (rig && rig.rig_state) || rig || {};
+    const activeProfileId =
+      (rig && rig.active_profile_id) || rs.profile_id || "";
+
+    const sel = $("rigProfileSelect");
+    const prevVal = sel.value;
+    clearNode(sel);
+    sel.appendChild(el("option", { value: "", textContent: "-- Select Profile --" }));
+    for (const p of state.profiles) {
+      const freqStr = p.freq_hz ? ` (${formatFreqHz(p.freq_hz)} ${p.mode || ""})` : "";
+      sel.appendChild(
+        el("option", {
+          value: p.id,
+          textContent: `${p.label || p.name || p.id}${freqStr}`,
+        })
+      );
+    }
+    sel.value = activeProfileId || (state.profiles.some((p) => p.id === prevVal) ? prevVal : "");
+
+    const freqText = formatFreqHz(rs.freq_hz);
+    const modeText = rs.mode || "--";
+    const isTx = Boolean(rs.ptt || rs.state === "tx");
+    const pttText = isTx ? "TX" : "RX";
+    const sMeter = rs.s_meter || (rs.strength_db != null ? `${Number(rs.strength_db).toFixed(0)} dB` : "S0");
+    const owner = (rig && rig.active_adapter_id) || rs.owner_id || rs.state || "idle";
+
+    // Header VFO pill
+    $("vfoFreq").textContent = freqText;
+    $("vfoMode").textContent = modeText;
+    const pttEl = $("vfoPtt");
+    pttEl.textContent = pttText;
+    pttEl.classList.toggle("tx", isTx);
+    $("vfoSMeter").textContent = sMeter;
+
+    // Drawer VFO readout
+    $("drawerVfoFreq").textContent = freqText;
+    $("drawerVfoMode").textContent = modeText;
+    const dPttEl = $("drawerVfoPtt");
+    dPttEl.textContent = pttText;
+    dPttEl.classList.toggle("tx", isTx);
+    $("drawerVfoSMeter").textContent = sMeter;
+    $("drawerVfoOwner").textContent = `owner: ${owner}`;
+
+    // Track rig changes for Ether Log
+    const sig = `${activeProfileId}|${rs.freq_hz || ""}|${modeText}|${owner}`;
+    if (lastRigSignature && sig !== lastRigSignature) {
+      logEther("sys", `rig: ${freqText} ${modeText} owner=${owner}${activeProfileId ? " profile=" + activeProfileId : ""}`);
+    }
+    lastRigSignature = sig;
+  }
+
+  function linkDotClass(link) {
+    const s = String(link.status || "").toLowerCase();
+    if (s === "connected" || s === "active" || s === "ready") return "ok";
+    if (s === "degraded" || s === "parked" || s === "busy" || s === "connecting") return "warn";
+    if (s === "error" || s === "failed" || s === "stopped") return "err";
+    return "";
+  }
+
+  function hasActiveFilter() {
+    return Boolean(state.filterLinkId || state.filterContactId || state.filterPeer);
+  }
+
+  function clearAllFilters() {
+    state.filterLinkId = null;
+    state.filterContactId = null;
+    state.filterPeer = null;
+    renderPeersBar();
+    renderContactBook();
+    renderTimeline();
+  }
+
+  function renderLinkBusPills() {
+    const box = $("linkBusPills");
+    clearNode(box);
+    if (!state.links.length) {
+      box.appendChild(el("span", { className: "empty", textContent: "No links configured" }));
+      return;
+    }
+    for (const link of state.links) {
+      const caps = link.capabilities;
+      const isActive = state.filterLinkId === link.link_id;
+      const pill = el(
+        "button",
+        {
+          type: "button",
+          className: `link-pill${isActive ? " active-filter" : ""}`,
+          title: `${link.link_id} (${link.link_kind}) - ${link.status}${link.detail ? ": " + link.detail : ""}`,
+          on: {
+            click: () => {
+              state.filterLinkId = state.filterLinkId === link.link_id ? null : link.link_id;
+              state.filterContactId = null;
+              state.filterPeer = null;
+              if (state.filterLinkId) {
+                $("compLink").value = state.filterLinkId;
+                onComposerLinkChange();
+              }
+              renderPeersBar();
+              renderContactBook();
+              renderTimeline();
+            },
+          },
+        },
+        el("span", { className: `dot ${linkDotClass(link)}` }),
+        el("span", { textContent: link.link_id }),
+        el("span", { className: "badge-mini", textContent: link.status })
+      );
+      if (caps.encryption_active) {
+        pill.appendChild(el("span", { className: "badge-mini enc", textContent: "ENC" }));
+      } else if (caps.regulatory_domain === "amateur_part97") {
+        pill.appendChild(el("span", { className: "badge-mini p97", textContent: "P97" }));
+      }
+      box.appendChild(pill);
+    }
+  }
+
+  function renderPeersList() {
+    const box = $("peers");
+    clearNode(box);
+    if (!state.peers.length) {
+      box.appendChild(el("span", { className: "empty", textContent: "Listening for stations..." }));
+      return;
+    }
+    const nowSec = Date.now() / 1000;
+    for (const p of state.peers.slice(0, 20)) {
+      const addr = String(p.address || p.display_name || "").trim();
+      const label = String(p.display_name || p.address || "?").trim();
+      if (!addr && !label) continue;
+      const lastSeen = Number(p.last_seen) || 0;
+      const stale = lastSeen > 0 && nowSec - lastSeen > 180;
+      const snr = p.snr_db ?? (p.meta && p.meta.snr_db);
+      const snrTxt = snr !== null && snr !== undefined ? ` · ${snr} dB` : "";
+      const ageTxt = lastSeen > 0 ? ` · ${formatRelativeAge(lastSeen)}` : "";
+      const filterKey = addr || label;
+      const isActive =
+        state.filterPeer && state.filterPeer.toUpperCase() === filterKey.toUpperCase();
+
+      box.appendChild(
+        el("button", {
+          type: "button",
+          className: `peer-pill${stale ? " stale" : ""}${isActive ? " active-filter" : ""}`,
+          title: `${label}${p.link_id ? " via " + p.link_id : ""} — click to filter traffic`,
+          textContent: `${label}${snrTxt}${ageTxt}`,
+          on: {
+            click: () => {
+              state.filterPeer = isActive ? null : filterKey;
+              state.filterLinkId = null;
+              state.filterContactId = null;
+              renderPeersBar();
+              renderContactBook();
+              renderTimeline();
+            },
+          },
+        })
+      );
+    }
+  }
+
+  function renderPeersBar() {
+    renderLinkBusPills();
+    renderPeersList();
+    $("clearFilterBtn").hidden = !hasActiveFilter();
+
+    let scopeLabel = "All Traffic";
+    if (state.filterLinkId) {
+      scopeLabel = `Link: ${state.filterLinkId}`;
+    } else if (state.filterContactId) {
+      const c = state.contactsById.get(state.filterContactId);
+      scopeLabel = `Contact: ${c ? c.display_name : state.filterContactId}`;
+    } else if (state.filterPeer) {
+      scopeLabel = `Station: ${state.filterPeer}`;
+    }
+    $("timelineScopeLabel").textContent = scopeLabel;
+    renderSpec();
+  }
+
+  function renderSandboxImpairments() {
+    const imp = state.impairments || {};
+    if (imp.snr_db !== undefined && imp.snr_db !== null) {
+      $("impSnr").value = String(imp.snr_db);
+      $("impSnrVal").textContent = `${imp.snr_db} dB`;
+    }
+    if (imp.fade_depth_db !== undefined) {
+      $("impFadeDepth").value = String(imp.fade_depth_db);
+      $("impFadeDepthVal").textContent = `${imp.fade_depth_db} dB`;
+    }
+    if (imp.fade_hz !== undefined && imp.fade_hz !== null) {
+      $("impFadeRate").value = String(imp.fade_hz);
+      $("impFadeRateVal").textContent = `${Number(imp.fade_hz).toFixed(1)} Hz`;
+    }
+    if (imp.drop_pct !== undefined) {
+      $("impDropPct").value = String(imp.drop_pct);
+      $("impDropPctVal").textContent = `${imp.drop_pct}%`;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -750,117 +1122,8 @@
     }
   }
 
-  function renderRigControls() {
-    const rig = getPrimaryRig();
-    const rs = (rig && rig.rig_state) || rig || {};
-    const activeProfileId =
-      (rig && rig.active_profile_id) || rs.profile_id || "";
-
-    const sel = $("rigProfileSelect");
-    const prevVal = sel.value;
-    clearNode(sel);
-    sel.appendChild(el("option", { value: "", textContent: "-- Select Profile --" }));
-    for (const p of state.profiles) {
-      const freqStr = p.freq_hz ? ` (${formatFreqHz(p.freq_hz)} ${p.mode || ""})` : "";
-      sel.appendChild(
-        el("option", {
-          value: p.id,
-          textContent: `${p.label || p.name || p.id}${freqStr}`,
-        })
-      );
-    }
-    sel.value = activeProfileId || (state.profiles.some((p) => p.id === prevVal) ? prevVal : "");
-
-    $("vfoFreq").textContent = formatFreqHz(rs.freq_hz);
-    $("vfoMode").textContent = rs.mode || "--";
-    const pttEl = $("vfoPtt");
-    const isTx = Boolean(rs.ptt || rs.state === "tx");
-    pttEl.textContent = isTx ? "TX" : "RX";
-    pttEl.classList.toggle("tx", isTx);
-
-    const sMeter = rs.s_meter || (rs.strength_db != null ? `${Number(rs.strength_db).toFixed(0)} dB` : "S0");
-    $("vfoSMeter").textContent = sMeter;
-
-    const owner =
-      (rig && rig.active_adapter_id) || rs.owner_id || rs.state || "idle";
-    $("vfoOwner").textContent = `owner: ${owner}`;
-  }
-
-  function linkDotClass(link) {
-    const s = String(link.status || "").toLowerCase();
-    if (s === "connected" || s === "active" || s === "ready") return "ok";
-    if (s === "degraded" || s === "parked" || s === "busy" || s === "connecting") return "warn";
-    if (s === "error" || s === "failed" || s === "stopped") return "err";
-    return "";
-  }
-
-  function renderLinkBusPills() {
-    const box = $("linkBusPills");
-    clearNode(box);
-    if (!state.links.length) {
-      box.appendChild(el("span", { className: "hint", textContent: "No links configured" }));
-      return;
-    }
-    for (const link of state.links) {
-      const caps = link.capabilities;
-      const isActiveFilter = state.scope === "links" && state.filterLinkId === link.link_id;
-      const pill = el(
-        "button",
-        {
-          type: "button",
-          className: `link-pill${isActiveFilter ? " active-filter" : ""}`,
-          title: `${link.link_id} (${link.link_kind}) - ${link.status}${link.detail ? ": " + link.detail : ""}`,
-          on: {
-            click: () => {
-              state.scope = "links";
-              state.filterLinkId =
-                state.filterLinkId === link.link_id ? null : link.link_id;
-              state.filterContactId = null;
-              if (state.filterLinkId) {
-                $("compLink").value = state.filterLinkId;
-                onComposerLinkChange();
-              }
-              renderScopeAndSidebar();
-              renderLinkBusPills();
-              renderTimeline();
-            },
-          },
-        },
-        el("span", { className: `dot ${linkDotClass(link)}` }),
-        el("span", { textContent: link.link_id }),
-        el("span", { className: "badge-mini", textContent: link.status })
-      );
-      if (caps.encryption_active) {
-        pill.appendChild(el("span", { className: "badge-mini enc", textContent: "ENC" }));
-      } else if (caps.regulatory_domain === "amateur_part97") {
-        pill.appendChild(el("span", { className: "badge-mini p97", textContent: "P97" }));
-      }
-      box.appendChild(pill);
-    }
-  }
-
-  function renderSandboxImpairments() {
-    const imp = state.impairments || {};
-    if (imp.snr_db !== undefined && imp.snr_db !== null) {
-      $("impSnr").value = String(imp.snr_db);
-      $("impSnrVal").textContent = `${imp.snr_db} dB`;
-    }
-    if (imp.fade_depth_db !== undefined) {
-      $("impFadeDepth").value = String(imp.fade_depth_db);
-      $("impFadeDepthVal").textContent = `${imp.fade_depth_db} dB`;
-    }
-    if (imp.fade_hz !== undefined && imp.fade_hz !== null) {
-      $("impFadeRate").value = String(imp.fade_hz);
-      $("impFadeRateVal").textContent = `${Number(imp.fade_hz).toFixed(1)} Hz`;
-    }
-    if (imp.drop_pct !== undefined) {
-      $("impDropPct").value = String(imp.drop_pct);
-      $("impDropPctVal").textContent = `${imp.drop_pct}%`;
-    }
-  }
-
   // ---------------------------------------------------------------------------
-  // Rendering: Left Sidebar (Scope & Contact Book)
+  // Dropdown Population & Voice Link Indicator
   // ---------------------------------------------------------------------------
   function populateLinkDropdowns() {
     const linkSelects = [$("cePreferredLink"), $("ceLinkId"), $("compLink"), $("fwdLink")];
@@ -903,60 +1166,20 @@
     }
   }
 
-  function renderScopeAndSidebar() {
-    const scopeBtns = $("scopeFilters").querySelectorAll("button[data-scope]");
-    for (const btn of scopeBtns) {
-      btn.classList.toggle("active", btn.dataset.scope === state.scope);
-    }
-
-    const linkBar = $("linkFilterBar");
-    clearNode(linkBar);
-    if (state.scope === "links") {
-      linkBar.hidden = false;
-      for (const link of state.links) {
-        linkBar.appendChild(
-          el("button", {
-            type: "button",
-            className: `small${state.filterLinkId === link.link_id ? " active" : ""}`,
-            textContent: link.link_id,
-            on: {
-              click: () => {
-                state.filterLinkId =
-                  state.filterLinkId === link.link_id ? null : link.link_id;
-                renderScopeAndSidebar();
-                renderLinkBusPills();
-                renderTimeline();
-              },
-            },
-          })
-        );
+  function updateVoiceLinkStatus() {
+    const vLink = resolveVoiceLink();
+    const badge = $("voiceLinkBadge");
+    const recBtn = $("rec");
+    if (vLink) {
+      badge.textContent = `via ${vLink.link_id} (${vLink.link_kind})`;
+      recBtn.disabled = false;
+    } else {
+      badge.textContent = "no voice link";
+      recBtn.disabled = true;
+      if (!pttRecorder || pttRecorder.state !== "recording") {
+        $("pttNote").textContent = "No voice-capable link (crowcall / lxmf) configured.";
       }
-    } else {
-      linkBar.hidden = true;
     }
-
-    const activeBar = $("activeFilterBar");
-    if (state.scope === "links" && state.filterLinkId) {
-      activeBar.hidden = false;
-      $("activeFilterLabel").textContent = `Link: ${state.filterLinkId}`;
-      $("timelineScopeLabel").textContent = `Link: ${state.filterLinkId}`;
-    } else if (state.scope === "contacts" && state.filterContactId) {
-      const c = state.contactsById.get(state.filterContactId);
-      const name = c ? c.display_name : state.filterContactId;
-      activeBar.hidden = false;
-      $("activeFilterLabel").textContent = `Contact: ${name}`;
-      $("timelineScopeLabel").textContent = `Contact: ${name}`;
-    } else {
-      activeBar.hidden = true;
-      $("timelineScopeLabel").textContent =
-        state.scope === "links"
-          ? "Links (All)"
-          : state.scope === "contacts"
-            ? "Contacts (All)"
-            : "All Traffic";
-    }
-
-    renderContactBook();
   }
 
   // ---------------------------------------------------------------------------
@@ -1110,7 +1333,6 @@
       "aria-label": "Tactical bearing and range radar plot",
     });
 
-    // 3 concentric range rings
     for (let i = 1; i <= 3; i++) {
       const r = (R * i) / 3;
       svg.appendChild(
@@ -1131,11 +1353,9 @@
       );
     }
 
-    // N-S and E-W crosshair axes
     svg.appendChild(svgEl("line", { className: "radar-axis", x1: cx, y1: cy - R, x2: cx, y2: cy + R }));
     svg.appendChild(svgEl("line", { className: "radar-axis", x1: cx - R, y1: cy, x2: cx + R, y2: cy }));
 
-    // Cardinal ticks and labels (N / E / S / W)
     const cardinals = [
       { label: "N", angle: -90 },
       { label: "E", angle: 0 },
@@ -1165,7 +1385,6 @@
       );
     }
 
-    // Center QTH marker
     const qthText = qthMode === "centroid" ? "CTR" : "QTH";
     const qthTitle =
       qth && qthMode === "station"
@@ -1214,53 +1433,54 @@
       const shortLabel = t.label.length > 10 ? t.label.slice(0, 9) + "\u2026" : t.label;
       const isSelected = state.selectedRadarTargetKey === t.key;
 
-      const g = svgEl(
-        "g",
-        {
-          className: `radar-target${isSelected ? " selected" : ""}`,
-          tabindex: "0",
-          role: "button",
-          "aria-label": formatRadarTargetReadout(t),
-          on: {
-            mouseenter: () => {
-              readout.textContent = formatRadarTargetReadout(t);
-            },
-            focus: () => {
-              readout.textContent = formatRadarTargetReadout(t);
-            },
-            mouseleave: () => {
-              readout.textContent = defaultReadout();
-            },
-            blur: () => {
-              readout.textContent = defaultReadout();
-            },
-            click: () => {
-              state.selectedRadarTargetKey =
-                state.selectedRadarTargetKey === t.key ? null : t.key;
-              renderRadar();
-            },
-            keydown: (ev) => {
-              if (ev.key === "Enter" || ev.key === " ") {
-                ev.preventDefault();
+      svg.appendChild(
+        svgEl(
+          "g",
+          {
+            className: `radar-target${isSelected ? " selected" : ""}`,
+            tabindex: "0",
+            role: "button",
+            "aria-label": formatRadarTargetReadout(t),
+            on: {
+              mouseenter: () => {
+                readout.textContent = formatRadarTargetReadout(t);
+              },
+              focus: () => {
+                readout.textContent = formatRadarTargetReadout(t);
+              },
+              mouseleave: () => {
+                readout.textContent = defaultReadout();
+              },
+              blur: () => {
+                readout.textContent = defaultReadout();
+              },
+              click: () => {
                 state.selectedRadarTargetKey =
                   state.selectedRadarTargetKey === t.key ? null : t.key;
                 renderRadar();
-              }
+              },
+              keydown: (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  state.selectedRadarTargetKey =
+                    state.selectedRadarTargetKey === t.key ? null : t.key;
+                  renderRadar();
+                }
+              },
             },
           },
-        },
-        svgEl("title", { textContent: formatRadarTargetReadout(t) }),
-        svgEl("circle", { className: "radar-hit", cx: px.toFixed(1), cy: py.toFixed(1), r: "10" }),
-        svgEl("circle", { className: "radar-dot", cx: px.toFixed(1), cy: py.toFixed(1), r: "3.8" }),
-        svgEl("text", {
-          className: "radar-target-label",
-          x: lx.toFixed(1),
-          y: ly.toFixed(1),
-          "text-anchor": alignEnd ? "end" : "start",
-          textContent: shortLabel,
-        })
+          svgEl("title", { textContent: formatRadarTargetReadout(t) }),
+          svgEl("circle", { className: "radar-hit", cx: px.toFixed(1), cy: py.toFixed(1), r: "10" }),
+          svgEl("circle", { className: "radar-dot", cx: px.toFixed(1), cy: py.toFixed(1), r: "3.8" }),
+          svgEl("text", {
+            className: "radar-target-label",
+            x: lx.toFixed(1),
+            y: ly.toFixed(1),
+            "text-anchor": alignEnd ? "end" : "start",
+            textContent: shortLabel,
+          })
+        )
       );
-      svg.appendChild(g);
     }
 
     clearNode(wrap);
@@ -1274,11 +1494,14 @@
     readout.textContent = defaultReadout();
   }
 
+  // ---------------------------------------------------------------------------
+  // Rendering: Contact Book
+  // ---------------------------------------------------------------------------
   function renderContactBook() {
     const list = $("contactList");
     clearNode(list);
     if (!state.contacts.length) {
-      list.appendChild(el("div", { className: "empty-note", textContent: "No contacts saved." }));
+      list.appendChild(el("div", { className: "empty", textContent: "No contacts saved." }));
       return;
     }
 
@@ -1287,7 +1510,7 @@
       const epContainer = el("div", { className: "endpoint-list" });
       const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
       if (!endpoints.length) {
-        epContainer.appendChild(el("span", { className: "hint", textContent: "No endpoints" }));
+        epContainer.appendChild(el("span", { className: "hint-inline", textContent: "No endpoints" }));
       } else {
         for (const ep of endpoints) {
           const uri = ep.uri || `${ep.scheme}:${ep.address}`;
@@ -1302,7 +1525,6 @@
         }
       }
 
-      // Inline add-endpoint form
       const epScheme = el(
         "select",
         { "aria-label": "Endpoint scheme" },
@@ -1338,6 +1560,7 @@
                 });
                 epAddr.value = "";
                 epForm.hidden = true;
+                logEther("sys", `contact ${c.display_name}: added ${epScheme.value}:${address}`);
                 await loadState();
               } catch (err) {
                 setComposerFeedback(`Endpoint error: ${err.message}`, true);
@@ -1364,95 +1587,100 @@
         )
       );
 
-      const card = el(
-        "div",
-        { className: `contact-item${isSelected ? " selected" : ""}` },
+      list.appendChild(
         el(
           "div",
-          { className: "contact-top" },
-          el("span", { className: "contact-name", textContent: c.display_name }),
-          c.callsign ? el("span", { className: "contact-call", textContent: c.callsign }) : null
-        ),
-        c.notes ? el("div", { className: "contact-notes", textContent: c.notes }) : null,
-        epContainer,
-        el(
-          "div",
-          { className: "contact-actions" },
-          el("button", {
-            type: "button",
-            className: "small",
-            textContent: "Filter",
-            on: {
-              click: () => {
-                state.scope = "contacts";
-                state.filterContactId = state.filterContactId === c.id ? null : c.id;
-                state.filterLinkId = null;
-                renderScopeAndSidebar();
-                renderLinkBusPills();
-                renderTimeline();
+          { className: `contact-item${isSelected ? " selected" : ""}` },
+          el(
+            "div",
+            { className: "contact-top" },
+            el("span", { className: "contact-name", textContent: c.display_name }),
+            c.callsign ? el("span", { className: "contact-call", textContent: c.callsign }) : null
+          ),
+          c.notes ? el("div", { className: "contact-notes", textContent: c.notes }) : null,
+          epContainer,
+          el(
+            "div",
+            { className: "contact-actions" },
+            el("button", {
+              type: "button",
+              className: `small${isSelected ? " active" : ""}`,
+              textContent: "Filter",
+              on: {
+                click: () => {
+                  state.filterContactId = state.filterContactId === c.id ? null : c.id;
+                  state.filterLinkId = null;
+                  state.filterPeer = null;
+                  renderPeersBar();
+                  renderContactBook();
+                  renderTimeline();
+                },
               },
-            },
-          }),
-          el("button", {
-            type: "button",
-            className: "small primary",
-            textContent: "Compose",
-            on: {
-              click: () => {
-                $("compContact").value = c.id;
-                onComposerContactChange();
+            }),
+            el("button", {
+              type: "button",
+              className: "small primary",
+              textContent: "Compose",
+              on: {
+                click: () => {
+                  $("compContact").value = c.id;
+                  onComposerContactChange();
+                },
               },
-            },
-          }),
-          el("button", {
-            type: "button",
-            className: "small",
-            textContent: "+ Endpoint",
-            on: {
-              click: () => {
-                epForm.hidden = !epForm.hidden;
+            }),
+            el("button", {
+              type: "button",
+              className: "small",
+              textContent: "+ Endpoint",
+              on: {
+                click: () => {
+                  epForm.hidden = !epForm.hidden;
+                },
               },
-            },
-          }),
-          el("button", {
-            type: "button",
-            className: "small danger",
-            textContent: "Delete",
-            on: {
-              click: async () => {
-                try {
-                  await apiFetch(`/api/contacts/${encodeURIComponent(c.id)}`, {
-                    method: "DELETE",
-                  });
-                  if (state.filterContactId === c.id) {
-                    state.filterContactId = null;
+            }),
+            el("button", {
+              type: "button",
+              className: "small danger",
+              textContent: "Delete",
+              on: {
+                click: async () => {
+                  try {
+                    await apiFetch(`/api/contacts/${encodeURIComponent(c.id)}`, {
+                      method: "DELETE",
+                    });
+                    if (state.filterContactId === c.id) {
+                      state.filterContactId = null;
+                    }
+                    logEther("sys", `contact deleted: ${c.display_name}`);
+                    await loadState();
+                  } catch (err) {
+                    setComposerFeedback(`Delete failed: ${err.message}`, true);
                   }
-                  await loadState();
-                } catch (err) {
-                  setComposerFeedback(`Delete failed: ${err.message}`, true);
-                }
+                },
               },
-            },
-          })
-        ),
-        epForm
+            })
+          ),
+          epForm
+        )
       );
-      list.appendChild(card);
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Rendering: Chronological Timeline & Live SSTV Canvas
+  // Rendering: Hero Traffic Feed & Live SSTV Canvas
   // ---------------------------------------------------------------------------
   function matchesScopeAndSearch(env) {
-    if (state.scope === "links" && state.filterLinkId) {
-      if (env.link_id !== state.filterLinkId) return false;
-    } else if (state.scope === "contacts") {
-      if (state.filterContactId) {
-        if (env.contact_id !== state.filterContactId) return false;
-      } else if (!env.contact_id) {
-        return false;
-      }
+    if (state.filterLinkId && env.link_id !== state.filterLinkId) {
+      return false;
+    }
+    if (state.filterContactId && env.contact_id !== state.filterContactId) {
+      return false;
+    }
+    if (state.filterPeer) {
+      const target = state.filterPeer.toUpperCase();
+      const s = String(env.sender || "").toUpperCase();
+      const r = String(env.recipient || "").toUpperCase();
+      if (s !== target && r !== target) return false;
     }
 
     const q = state.searchQuery.trim().toLowerCase();
@@ -1590,11 +1818,10 @@
         "div",
         { className: "env-head" },
         el("span", { className: `dir-badge ${dir}`, textContent: dir.toUpperCase() }),
-        el("span", { className: "env-parties", textContent: `${senderLabel} -> ${recipLabel}` }),
-        el("span", {
-          className: "env-link",
-          textContent: `${env.link_id}${env.mode ? " / " + env.mode : ""}`,
-        }),
+        el("span", { className: "env-who", textContent: senderLabel }),
+        el("span", { className: "env-recip", textContent: `\u2192 ${recipLabel}` }),
+        el("span", { className: "env-link-pill", textContent: env.link_id || "?" }),
+        env.mode ? el("span", { className: "env-mode-pill", textContent: env.mode }) : null,
         el("span", { className: `env-status ${status}`, textContent: status }),
         el("span", {
           className: "env-time",
@@ -1616,8 +1843,8 @@
       card.appendChild(buildWxCard(wxData, env));
     } else if (kind === "voice") {
       if (env.artifact_id) {
-        const inlineUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`;
-        const dlUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}`;
+        const inlineUrl = api(`/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`);
+        const dlUrl = api(`/api/artifacts/${encodeURIComponent(env.artifact_id)}`);
         card.appendChild(
           el("audio", {
             className: "env-audio",
@@ -1651,7 +1878,7 @@
         box.appendChild(
           el("a", {
             className: "artifact-link",
-            href: `/api/artifacts/${encodeURIComponent(env.artifact_id)}`,
+            href: api(`/api/artifacts/${encodeURIComponent(env.artifact_id)}`),
             download: "",
             textContent: "Download File",
           })
@@ -1705,8 +1932,8 @@
       });
       sstvWrap.appendChild(canvas);
       if (env.artifact_id) {
-        const imgUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`;
-        const dlUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}`;
+        const imgUrl = api(`/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`);
+        const dlUrl = api(`/api/artifacts/${encodeURIComponent(env.artifact_id)}`);
         const img = new Image();
         img.addEventListener("load", () => {
           canvas.width = img.naturalWidth || 160;
@@ -1738,7 +1965,6 @@
       card.appendChild(el("div", { className: "env-text", textContent: env.text || "" }));
     }
 
-    // RF metadata & Forward button
     const metaRow = el("div", { className: "env-meta-row" });
     if (rf.snr_db !== undefined && rf.snr_db !== null) {
       metaRow.appendChild(el("span", { textContent: `SNR ${rf.snr_db} dB` }));
@@ -1783,12 +2009,18 @@
 
     clearNode(feed);
     if (!visible.length && !liveSstvFrames.size) {
-      feed.appendChild(el("div", { className: "empty-note", textContent: "No messages match current filter." }));
+      feed.appendChild(
+        el("div", {
+          className: "empty",
+          textContent: hasActiveFilter() || state.searchQuery.trim()
+            ? "No messages match current filter."
+            : "Nothing heard yet.",
+        })
+      );
     } else {
       for (const env of visible) {
         feed.appendChild(renderEnvelopeCard(env));
       }
-      // Append any still-decoding live SSTV cards at the bottom
       for (const entry of liveSstvFrames.values()) {
         if (!state.filterLinkId || state.filterLinkId === entry.linkId) {
           feed.appendChild(entry.cardEl);
@@ -1811,6 +2043,13 @@
     const totalLines = Math.max(1, Number(ev.total_lines) || 120);
     const line = Math.max(0, Math.min(totalLines - 1, Number(ev.line) || 0));
     const isColor = Boolean(ev.color);
+
+    let binStr;
+    try {
+      binStr = atob(ev.pixels_b64);
+    } catch (_err) {
+      return;
+    }
 
     let entry = liveSstvFrames.get(key);
     if (!entry) {
@@ -1836,8 +2075,8 @@
           "div",
           { className: "env-head" },
           el("span", { className: "dir-badge rx", textContent: "RX" }),
-          el("span", { className: "env-parties", textContent: `SSTV (${ev.mode || "sstv"})` }),
-          el("span", { className: "env-link", textContent: linkId }),
+          el("span", { className: "env-who", textContent: `SSTV (${ev.mode || "sstv"})` }),
+          el("span", { className: "env-link-pill", textContent: linkId }),
           statusEl
         ),
         el("div", { className: "sstv-wrap" }, canvas, snrEl)
@@ -1855,17 +2094,18 @@
         statusEl,
         snrEl,
         cardEl,
+        loggedDone: false,
       };
       liveSstvFrames.set(key, entry);
+      logEther("rx", `SSTV RX frame ${frameId} started (${ev.mode || "sstv"} ${width}x${totalLines} on ${linkId})`);
       const feed = $("timeline");
-      const empty = feed.querySelector(".empty-note");
+      const empty = feed.querySelector(".empty");
       if (empty) clearNode(feed);
       feed.appendChild(cardEl);
       feed.scrollTop = feed.scrollHeight;
     }
 
     if (entry.ctx) {
-      const binStr = atob(ev.pixels_b64);
       const imgData = entry.ctx.createImageData(width, 1);
       const dst = imgData.data;
       if (isColor) {
@@ -1894,6 +2134,11 @@
     const snrTxt = ev.snr_est_db != null ? `SNR ${ev.snr_est_db} dB` : "";
     const slantTxt = ev.slant_ppm != null ? `Slant ${ev.slant_ppm} ppm` : "";
     entry.snrEl.textContent = [lockTxt, snrTxt, slantTxt].filter(Boolean).join(" · ");
+
+    if (line + 1 >= totalLines && !entry.loggedDone) {
+      entry.loggedDone = true;
+      logEther("rx", `SSTV RX frame ${frameId} complete (${totalLines} lines on ${linkId})`);
+    }
   }
 
   function clearMatchingLiveSstv(env) {
@@ -1909,7 +2154,191 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Rendering: Capability-Driven Composer
+  // Hybrid Voice PTT (Hold-to-Talk OR Tap-to-Latch) -> /api/send
+  // ---------------------------------------------------------------------------
+  function setPttNote(text) {
+    $("pttNote").textContent = text;
+  }
+
+  async function ensureMic() {
+    if (pttStream) return pttStream;
+    pttStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      pttAudioCtx = new AC();
+      pttAnalyser = pttAudioCtx.createAnalyser();
+      pttAnalyser.fftSize = 512;
+      pttAudioCtx.createMediaStreamSource(pttStream).connect(pttAnalyser);
+    }
+    return pttStream;
+  }
+
+  function pumpMicLevel() {
+    if (!pttAnalyser) return;
+    const buf = new Uint8Array(pttAnalyser.frequencyBinCount);
+    pttAnalyser.getByteTimeDomainData(buf);
+    let peak = 0;
+    for (const v of buf) {
+      peak = Math.max(peak, Math.abs(v - 128) / 128);
+    }
+    $("lvl").style.width = `${Math.min(100, peak * 160)}%`;
+    pttRaf = requestAnimationFrame(pumpMicLevel);
+  }
+
+  async function uploadVoiceBlob(blob, filename) {
+    const vLink = resolveVoiceLink();
+    if (!vLink) {
+      setPttNote("No voice-capable link (crowcall / lxmf) configured.");
+      logEther("drop", "TX voice blocked: no voice-capable link");
+      return;
+    }
+
+    const selLink = getSelectedComposerLink();
+    const sameLink = Boolean(selLink && selLink.link_id === vLink.link_id);
+    const contactId = sameLink ? $("compContact").value || "" : "";
+    const recipient = sameLink ? $("compRecipient").value.trim() : "";
+    const mode = sameLink ? $("compMode").value || "" : "";
+
+    const fd = new FormData();
+    fd.append("link_id", vLink.link_id);
+    if (contactId) fd.append("contact_id", contactId);
+    fd.append("recipient", recipient);
+    fd.append("mode", mode);
+    fd.append("kind", "voice");
+    fd.append("file", blob, filename);
+
+    setPttNote(`Transmitting voice (${formatBytes(blob.size)}) via ${vLink.link_id}...`);
+    try {
+      const resp = await apiFetch("/api/send", { method: "POST", body: fd });
+      if (resp && resp.envelope) {
+        upsertEnvelope(resp.envelope);
+        renderTimeline({ forceBottom: true });
+      } else {
+        await loadState();
+      }
+      setPttNote(`Voice sent via ${vLink.link_id} (${formatBytes(blob.size)}).`);
+      logEther("tx", `TX voice ${formatBytes(blob.size)} -> ${vLink.link_id}${recipient ? " (" + recipient + ")" : ""}`);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        setPttNote(`Voice send failed: ${err.message}`);
+        logEther("drop", `TX voice failed (${vLink.link_id}): ${err.message}`);
+      }
+    }
+  }
+
+  async function startPttRecording() {
+    if (pttRecorder && pttRecorder.state === "recording") return;
+    if (!resolveVoiceLink()) {
+      setPttNote("No voice-capable link (crowcall / lxmf) configured.");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $("mobRec").hidden = false;
+      setPttNote("Browser mic unavailable — use Phone Mic or Audio File below.");
+      return;
+    }
+
+    try {
+      await ensureMic();
+      if (pttAudioCtx && pttAudioCtx.state === "suspended") {
+        pttAudioCtx.resume().catch(() => {});
+      }
+    } catch (_err) {
+      $("mobRec").hidden = false;
+      setPttNote("Microphone blocked — check permissions or use Audio File below.");
+      return;
+    }
+
+    pttChunks = [];
+    pttCancelled = false;
+    const candidates = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/mp4",
+      "audio/ogg;codecs=opus",
+      "audio/ogg",
+    ];
+    const mime =
+      typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function"
+        ? candidates.find((t) => MediaRecorder.isTypeSupported(t)) || ""
+        : "";
+    try {
+      pttRecorder = mime
+        ? new MediaRecorder(pttStream, { mimeType: mime })
+        : new MediaRecorder(pttStream);
+    } catch (_err) {
+      $("mobRec").hidden = false;
+      setPttNote("Browser recorder unsupported — use Phone Mic below.");
+      return;
+    }
+
+    pttRecorder.addEventListener("dataavailable", (e) => {
+      if (e.data && e.data.size > 0) pttChunks.push(e.data);
+    });
+    pttRecorder.addEventListener("stop", () => {
+      if (pttCancelled) return;
+      const mt = (pttRecorder && pttRecorder.mimeType) || "";
+      const blob = new Blob(pttChunks, mt ? { type: mt } : undefined);
+      if (blob.size < 1000) {
+        setPttNote("Too short — hold longer or tap to latch.");
+        return;
+      }
+      const low = mt.toLowerCase();
+      const ext = low.includes("mp4") ? "m4a" : low.includes("ogg") ? "ogg" : low.includes("wav") ? "wav" : "webm";
+      uploadVoiceBlob(blob, `ptt-${Date.now()}.${ext}`);
+    });
+
+    pttRecorder.start();
+    $("rec").classList.add("on");
+    $("recCancelBtn").hidden = false;
+    $("rec").textContent = "Recording\u2026";
+    setPttNote("Recording — release to send, or tap Cancel.");
+    if (pttAnalyser) {
+      pttRaf = requestAnimationFrame(pumpMicLevel);
+    }
+  }
+
+  function stopPttRecording(sendIt) {
+    pttCancelled = !sendIt;
+    pttLatched = false;
+    if (pttRecorder && pttRecorder.state === "recording") {
+      pttRecorder.stop();
+    }
+    $("rec").classList.remove("on");
+    $("recCancelBtn").hidden = true;
+    $("rec").textContent = "Hold or Tap to Record";
+    if (pttRaf) {
+      cancelAnimationFrame(pttRaf);
+      pttRaf = null;
+    }
+    $("lvl").style.width = "0";
+    if (!sendIt) {
+      setPttNote("Recording cancelled.");
+    }
+  }
+
+  function releaseMediaResources() {
+    if (pttStream) {
+      for (const tr of pttStream.getTracks()) {
+        try {
+          tr.stop();
+        } catch (_err) {
+          // Ignore track stop errors.
+        }
+      }
+      pttStream = null;
+    }
+    if (pttAudioCtx) {
+      pttAudioCtx.close().catch(() => {});
+      pttAudioCtx = null;
+      pttAnalyser = null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Capability-Driven Message / Media Composer
   // ---------------------------------------------------------------------------
   function getSelectedComposerLink() {
     return state.linksById.get($("compLink").value) || state.links[0] || null;
@@ -1922,7 +2351,6 @@
     if (!c) return;
     const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
 
-    // Try matching endpoint to current link, else pick preferred link or first reachable link
     let curLink = getSelectedComposerLink();
     let matchedEp =
       curLink &&
@@ -1966,10 +2394,12 @@
     const link = getSelectedComposerLink();
     const modeSel = $("compMode");
     clearNode(modeSel);
+    updateVoiceLinkStatus();
 
     if (!link) {
-      $("compCapsSummary").textContent = "No active link selected";
+      $("compCapsSummary").textContent = "No active link";
       $("rigSwitchNotice").hidden = true;
+      $("voiceOnlyNotice").hidden = true;
       return;
     }
 
@@ -1987,38 +2417,42 @@
       modeSel.disabled = true;
     }
 
-    // Update Kind tabs per capabilities.kinds
     const tabBtns = $("kindTabs").querySelectorAll("button[data-kind]");
     const supported = new Set(caps.kinds);
+    let anyComposeKind = false;
     for (const btn of tabBtns) {
       const k = btn.dataset.kind;
       const ok = supported.has(k);
+      if (ok) anyComposeKind = true;
       btn.disabled = !ok;
       btn.classList.toggle("active", ok && k === state.composerKind);
     }
-    if (!supported.has(state.composerKind)) {
-      const fallback = ALL_KINDS.find((k) => supported.has(k)) || "text";
+
+    const voiceOnly = !anyComposeKind && supported.has("voice");
+    $("voiceOnlyNotice").hidden = !voiceOnly;
+    if (voiceOnly) {
+      for (const p of document.querySelectorAll("[data-kind-panel]")) {
+        p.hidden = true;
+      }
+      $("compSendBtn").disabled = true;
+    } else if (!supported.has(state.composerKind)) {
+      const fallback = COMPOSE_KINDS.find((k) => supported.has(k)) || "text";
       setComposerKind(fallback);
     } else {
       setComposerKind(state.composerKind);
     }
 
-    // Capabilities summary
     const bits = [];
-    bits.push(caps.regulatory_domain === "amateur_part97" ? "Part-97 Clear" : caps.regulatory_domain);
-    if (caps.encryption_active) bits.push("Encrypted");
-    if (caps.max_text_bytes != null) bits.push(`Max text: ${caps.max_text_bytes}B`);
-    if (caps.max_file_bytes != null && caps.max_file_bytes > 0) {
-      bits.push(`Max file: ${formatBytes(caps.max_file_bytes)}`);
-    }
-    if (caps.max_image_dims) {
-      bits.push(`Image: ${caps.max_image_dims[0]}x${caps.max_image_dims[1]}`);
-    }
+    bits.push(caps.regulatory_domain === "amateur_part97" ? "Part-97" : caps.regulatory_domain);
+    if (caps.encryption_active) bits.push("Enc");
+    if (caps.max_text_bytes != null) bits.push(`Max ${caps.max_text_bytes}B`);
+    if (caps.max_image_dims) bits.push(`${caps.max_image_dims[0]}x${caps.max_image_dims[1]}`);
     $("compCapsSummary").textContent = bits.join(" · ");
 
-    // Rig-switch notice
     renderRigSwitchNotice(link);
-    updateComposerByteCounter();
+    if (!voiceOnly) {
+      updateComposerByteCounter();
+    }
     updateImagePreviewDims();
   }
 
@@ -2042,7 +2476,7 @@
       rig.active_adapter_id || (rig.rig_state && rig.rig_state.owner_id) || "";
     const activeClean = String(activeId).replace(/^[a-z]+:/, "");
     if (activeClean && activeClean !== link.link_id) {
-      notice.textContent = `Rig Notice: ${groupName} is currently on "${activeClean}". Transmitting on "${link.link_id}" will park "${activeClean}" and switch rig profile/VFO.`;
+      notice.textContent = `Rig Notice: ${groupName} is on "${activeClean}". Transmitting on "${link.link_id}" will park "${activeClean}" and switch rig/VFO.`;
       notice.hidden = false;
     } else {
       notice.hidden = true;
@@ -2064,7 +2498,12 @@
 
   function updateComposerByteCounter() {
     const link = getSelectedComposerLink();
-    const maxBytes = link ? link.capabilities.max_text_bytes : null;
+    if (!link) return;
+    if (!$("voiceOnlyNotice").hidden) {
+      $("compSendBtn").disabled = true;
+      return;
+    }
+    const maxBytes = link.capabilities.max_text_bytes;
 
     if (state.composerKind === "text") {
       const len = utf8ByteLength($("compText").value);
@@ -2219,7 +2658,6 @@
       ctx.clearRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
 
-      // Try WebP first
       for (const q of step.qualities) {
         const blob = await canvasToBlobAsync(canvas, "image/webp", q);
         if (blob && blob.type === "image/webp") {
@@ -2232,7 +2670,6 @@
         }
       }
 
-      // JPEG fallback on opaque background
       ctx.fillStyle = "#000000";
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
@@ -2311,57 +2748,6 @@
     const fb = $("compFeedback");
     fb.textContent = msg || "";
     fb.className = `feedback${isError ? " err" : msg ? " ok" : ""}`;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Voice Recording Helper (WAV via WebAudio or MediaRecorder fallback)
-  // ---------------------------------------------------------------------------
-  async function toggleVoiceRecording() {
-    const btn = $("compVoiceRecBtn");
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      mediaRecorder.stop();
-      btn.textContent = "Record Mic";
-      btn.classList.remove("danger");
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setComposerFeedback("Microphone capture unavailable in this browser; pick an audio file.", true);
-      return;
-    }
-
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recChunks = [];
-      recStartTs = Date.now();
-      mediaRecorder = new MediaRecorder(mediaStream);
-      mediaRecorder.addEventListener("dataavailable", (e) => {
-        if (e.data && e.data.size > 0) recChunks.push(e.data);
-      });
-      mediaRecorder.addEventListener("stop", () => {
-        const mime = mediaRecorder.mimeType || "audio/webm";
-        const blob = new Blob(recChunks, { type: mime });
-        const durS = Math.max(0.1, (Date.now() - recStartTs) / 1000);
-        const ext = mime.includes("ogg") ? "ogg" : mime.includes("wav") ? "wav" : "webm";
-        state.composerVoiceBlob = blob;
-        state.composerVoiceFilename = `voice-${Date.now()}.${ext}`;
-        state.composerVoiceDurationS = durS;
-        const preview = $("compVoicePreview");
-        preview.src = URL.createObjectURL(blob);
-        preview.hidden = false;
-        $("compVoiceInfo").textContent = `Recorded ${durS.toFixed(1)}s (${formatBytes(blob.size)})`;
-        if (mediaStream) {
-          for (const tr of mediaStream.getTracks()) tr.stop();
-          mediaStream = null;
-        }
-      });
-      mediaRecorder.start();
-      btn.textContent = "Stop Recording";
-      btn.classList.add("danger");
-      setComposerFeedback("Recording microphone...", false);
-    } catch (err) {
-      setComposerFeedback(`Mic error: ${err.message}`, true);
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2483,6 +2869,7 @@
     releaseFastbwCamera();
     const summary = reason || `Stopped (${fastbwBatchCount} batch${fastbwBatchCount === 1 ? "" : "es"}, ${fastbwFrameCount} frames sent)`;
     updateVideoUi(false, summary);
+    logEther("sys", `FastBW video: ${summary}`);
   }
 
   async function startFastbwVideo() {
@@ -2557,6 +2944,7 @@
     const callLabel = (state.station && state.station.callsign) || "HOWLINK";
     updateVideoUi(true, `${sourceLabel} active · capturing batch 1...`);
     setComposerFeedback(`FastBW video started on ${link.link_id} (${sourceLabel}).`, false);
+    logEther("tx", `FastBW video started on ${link.link_id} (${sourceLabel})`);
 
     try {
       while (fastbwStreaming && !signal.aborted) {
@@ -2595,6 +2983,7 @@
         });
         fastbwBatchCount += 1;
         fastbwFrameCount += framesB64.length;
+        logEther("tx", `FastBW batch #${fastbwBatchCount} (3f) -> ${link.link_id}`);
         updateVideoUi(
           true,
           `${sourceLabel} · sent batch ${fastbwBatchCount} (${fastbwFrameCount} frames)`
@@ -2650,9 +3039,11 @@
       }
       const sentText = resp && resp.text ? `: ${resp.text}` : ".";
       setComposerFeedback(`Macro sent via ${link.link_id}${sentText}`, false);
+      logEther("tx", `TX macro ${macroId} -> ${link.link_id}${sentText}`);
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         setComposerFeedback(`Macro failed: ${err.message}`, true);
+        logEther("drop", `TX macro ${macroId} failed: ${err.message}`);
       }
     } finally {
       if (btn) btn.disabled = false;
@@ -2677,10 +3068,7 @@
 
     const fromInput = $("icsFromName");
     if (!fromInput.value.trim()) {
-      const st = state.station || {};
-      const call = st.callsign || "N0CALL";
-      const ssid = Number(st.ssid || 0);
-      fromInput.value = ssid > 0 ? `${call}-${ssid}` : call;
+      fromInput.value = ownStationCall();
     }
 
     $("ics213Error").hidden = true;
@@ -2737,6 +3125,7 @@
       $("ics213Form").reset();
       $("ics213Dialog").close();
       setComposerFeedback(`ICS-213 transmitted via ${link.link_id} (${fmt}).`, false);
+      logEther("tx", `TX ICS-213 "${payload.subject}" -> ${link.link_id} (${fmt})`);
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         errEl.textContent = err.message || "ICS-213 transmit failed.";
@@ -2748,7 +3137,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Composer Transmit
+  // Composer Transmit (Text / Image / File / Position)
   // ---------------------------------------------------------------------------
   async function sendComposerMessage() {
     const link = getSelectedComposerLink();
@@ -2832,30 +3221,21 @@
         fd.append("text", $("compFileCaption").value.trim() || state.composerFile.name);
         fd.append("file", state.composerFile, state.composerFile.name);
         resp = await apiFetch("/api/send", { method: "POST", body: fd });
-      } else if (kind === "voice") {
-        if (!state.composerVoiceBlob) {
-          throw new Error("Record a voice clip or choose an audio file");
-        }
-        const fd = new FormData();
-        fd.append("link_id", link.link_id);
-        if (contactId) fd.append("contact_id", contactId);
-        fd.append("recipient", recipient);
-        fd.append("mode", mode);
-        fd.append("kind", "voice");
-        fd.append("file", state.composerVoiceBlob, state.composerVoiceFilename || "voice.wav");
-        resp = await apiFetch("/api/send", { method: "POST", body: fd });
       }
 
       if (resp && resp.envelope) {
         upsertEnvelope(resp.envelope);
         renderTimeline({ forceBottom: true });
+        logEther("tx", `TX ${summarizeEnvelopeForLog(resp.envelope)}`);
       } else {
         await loadState();
+        logEther("tx", `TX ${kind} -> ${link.link_id}`);
       }
       setComposerFeedback("Transmitted / queued.", false);
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         setComposerFeedback(`Send failed: ${err.message}`, true);
+        logEther("drop", `TX ${kind} failed (${link.link_id}): ${err.message}`);
       }
     } finally {
       updateComposerByteCounter();
@@ -2885,7 +3265,6 @@
       );
     }
 
-    // Default to a different link if available
     const fwdLink = $("fwdLink");
     const other = state.links.find((l) => l.link_id !== env.link_id);
     if (other) {
@@ -2964,12 +3343,10 @@
       );
     };
 
-    // 1. Self-loop check
     if (dstLink.link_id === env.link_id) {
       addItem("warn", "Warning: Target link is the same as source link.");
     }
 
-    // 2. Hop count check
     const hopInfo = parseLoopHop(env);
     if (hopInfo.hop + 1 > 3) {
       addItem("err", `Blocked: Hop count ${hopInfo.hop + 1} exceeds max relay limit (3).`);
@@ -2978,7 +3355,6 @@
       addItem("ok", `Loop tag hop ${hopInfo.hop + 1} / 3 permitted.`);
     }
 
-    // 3. Kind compatibility
     let targetKind = String(env.kind || "text").toLowerCase();
     let candidateText = stripLoopPrefix(env.text || "");
     if (!caps.kinds.includes(targetKind)) {
@@ -2999,7 +3375,6 @@
       addItem("ok", `Kind "${targetKind}" is supported by ${dstLink.link_id}.`);
     }
 
-    // 4. Byte limit & truncation checkbox
     const projectedBytes = utf8ByteLength(`[hl:00000000:${hopInfo.hop + 1}] ${candidateText}`);
     const truncWrap = $("fwdTruncateWrap");
     if (caps.max_text_bytes != null && projectedBytes > caps.max_text_bytes) {
@@ -3024,7 +3399,6 @@
       }
     }
 
-    // 5. Part-97 Regulatory Guardrail
     const declassifyWrap = $("fwdDeclassifyWrap");
     const isPart97 = caps.regulatory_domain === "amateur_part97";
     const isRawEncrypted = Boolean(rawMeta.raw_encrypted || rawMeta.encrypted_payload);
@@ -3083,6 +3457,7 @@
       } else {
         await loadState();
       }
+      logEther("tx", `FWD ${id.slice(0, 8)} -> ${dstLinkId}`);
       $("forwardDialog").close();
     } catch (err) {
       const planErrors =
@@ -3101,10 +3476,6 @@
   // SSE Event Stream & Real-Time Updates
   // ---------------------------------------------------------------------------
   function closeSse() {
-    if (sseReconnectTimer) {
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
-    }
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -3125,24 +3496,54 @@
     const payload =
       "payload" in parsed && "topic" in parsed ? parsed.payload : parsed;
 
-    if (topic === "audio_spectrum" || topic === "audio.spectrum" || topic === "adapter.audio_spectrum" || topic === "rf_spectrum") {
+    if (
+      topic === "audio_spectrum" ||
+      topic === "audio.spectrum" ||
+      topic === "adapter.audio_spectrum" ||
+      topic === "rf_spectrum"
+    ) {
       handleAudioSpectrum(payload);
       return;
     }
 
-    if (topic === "sstv_scanline" || topic === "adapter.sstv_scanline" || topic === "sstv.scanline") {
+    if (
+      topic === "sstv_scanline" ||
+      topic === "adapter.sstv_scanline" ||
+      topic === "sstv.scanline"
+    ) {
       handleSstvScanline(payload);
       return;
     }
 
-    if (topic === "envelope.rx" || topic === "envelope.tx" || topic === "envelope.updated" || topic === "envelope") {
+    if (
+      topic === "envelope.rx" ||
+      topic === "envelope.tx" ||
+      topic === "envelope.updated" ||
+      topic === "envelope"
+    ) {
       const env = payload.envelope || payload;
       if (env && env.id) {
+        const isNew = !state.envelopesById.has(env.id);
         clearMatchingLiveSstv(env);
         upsertEnvelope(env);
+        if (String(env.direction || "").toLowerCase() === "rx") {
+          notePeerFromEnvelope(env);
+          renderPeersBar();
+        }
         renderTimeline();
         if (String(env.kind || "").toLowerCase() === "position" || extractPosition(env)) {
           renderRadar();
+        }
+        if (isNew || topic === "envelope.rx" || topic === "envelope.tx") {
+          const dir = String(env.direction || "rx").toLowerCase();
+          const st = String(env.status || "").toLowerCase();
+          const logCls =
+            st === "failed" || st === "degraded" || st === "aborted"
+              ? "drop"
+              : dir === "tx"
+                ? "tx"
+                : "rx";
+          logEther(logCls, `${dir.toUpperCase()} ${summarizeEnvelopeForLog(env)}`);
         }
       }
       return;
@@ -3151,6 +3552,7 @@
     if (topic === "envelope.status" || topic === "envelope_status") {
       const id = payload.envelope_id || payload.id;
       const existing = id ? state.envelopesById.get(id) : null;
+      const newStatus = String(payload.status || (existing && existing.status) || "").toLowerCase();
       if (existing) {
         existing.status = payload.status || existing.status;
         if (payload.rf_meta) {
@@ -3163,6 +3565,13 @@
       } else {
         loadState().catch(() => {});
       }
+      const cls =
+        newStatus === "failed" || newStatus === "degraded" || newStatus === "aborted"
+          ? "drop"
+          : newStatus === "acked"
+            ? "rx"
+            : "sys";
+      logEther(cls, `status ${(id || "?").slice(0, 8)} -> ${newStatus || "updated"}`);
       return;
     }
 
@@ -3177,7 +3586,11 @@
           state.peers.push(payload);
         }
         state.peers.sort((a, b) => (Number(b.last_seen) || 0) - (Number(a.last_seen) || 0));
+        renderPeersBar();
         renderRadar();
+        const label = payload.display_name || payload.address || "?";
+        const snr = payload.snr_db != null ? ` (${payload.snr_db} dB)` : "";
+        logEther("rx", `peer ${label}${snr} on ${payload.link_id || "?"}`);
       }
       return;
     }
@@ -3187,6 +3600,7 @@
       if (payload.rig_state || payload.freq_hz !== undefined) {
         state.rigs[rg] = Object.assign({}, state.rigs[rg] || {}, payload);
         renderRigControls();
+        renderSpec();
         renderRigSwitchNotice(getSelectedComposerLink());
       } else {
         loadState().catch(() => {});
@@ -3198,13 +3612,20 @@
       const lid = payload.link_id;
       if (lid && state.linksById.has(lid)) {
         const cur = state.linksById.get(lid);
+        const prevMode = cur.mode;
+        const prevStatus = cur.status;
         Object.assign(cur, payload);
         if (payload.capabilities) {
           cur.capabilities = normalizeCaps(payload.capabilities);
         }
-        renderLinkBusPills();
+        renderPeersBar();
         if ($("compLink").value === lid) {
           onComposerLinkChange();
+        }
+        if (cur.mode && cur.mode !== prevMode) {
+          logEther("sys", `mode ${lid}: ${prevMode || "--"} -> ${cur.mode}`);
+        } else if (cur.status !== prevStatus) {
+          logEther("sys", `link ${lid}: ${prevStatus} -> ${cur.status}`);
         }
       } else {
         loadState().catch(() => {});
@@ -3225,15 +3646,16 @@
       const route = `${entry.src_link_id || "?"} -> ${entry.dst_link_id || "?"}`;
       const reason = entry.reason ? ` (${entry.reason})` : "";
       setComposerFeedback(`Relay ${action}: ${route}${reason}`, action === "blocked");
+      logEther(action === "blocked" ? "drop" : "tx", `relay ${action}: ${route}${reason}`);
       return;
     }
 
-    if (
-      topic.startsWith("contact.") ||
-      topic === "system.resync_required" ||
-      topic === "resync_required" ||
-      topic === "sandbox.impairments"
-    ) {
+    if (topic === "sandbox.impairments") {
+      loadState().catch(() => {});
+      return;
+    }
+
+    if (topic.startsWith("contact.") || topic === "system.resync_required" || topic === "resync_required") {
       loadState().catch(() => {});
     }
   }
@@ -3242,12 +3664,13 @@
     closeSse();
     if (state.authRequired) return;
 
-    const es = new EventSource("/api/events");
+    const es = new EventSource(api("/api/events"));
     eventSource = es;
 
     es.addEventListener("open", () => {
       state.sseConnected = true;
       renderTopBar();
+      logEther("sys", sseHasOpenedOnce ? "SSE reconnected" : "SSE stream connected");
       if (sseHasOpenedOnce) {
         loadState().catch(() => {});
       }
@@ -3255,10 +3678,12 @@
     });
 
     es.addEventListener("error", () => {
+      if (state.sseConnected) {
+        logEther("drop", "SSE disconnected — reconnecting...");
+      }
       state.sseConnected = false;
       renderTopBar();
-      // Probe auth status to detect 401 expiry cleanly
-      fetch("/api/state", { credentials: "same-origin" })
+      fetch(api("/api/state"), { credentials: "same-origin" })
         .then((r) => {
           if (r.status === 401) {
             showAuthModal();
@@ -3316,20 +3741,42 @@
     renderTopBar();
     populateLinkDropdowns();
     populateContactDropdowns();
-    renderScopeAndSidebar();
+    renderPeersBar();
+    renderContactBook();
     renderRadar();
     onComposerLinkChange();
     renderTimeline();
   }
 
-  function wireEvents() {
-    $("themeBtn").addEventListener("click", cycleTheme);
+  async function applyImpairments(payload, label) {
+    try {
+      const res = await apiFetch("/api/sandbox/impair", {
+        method: "POST",
+        json: payload,
+      });
+      state.impairments = (res && res.impairments) || Object.assign({}, state.impairments, payload);
+      renderTopBar();
+      setComposerFeedback(label || "Sandbox impairments updated.", false);
+      const imp = state.impairments;
+      logEther(
+        isSandboxLossActive() ? "drop" : "sys",
+        `sim channel: SNR=${imp.snr_db ?? "clean"}dB fade=${imp.fade_depth_db ?? 0}dB/${imp.fade_hz ?? 0}Hz drop=${imp.drop_pct ?? 0}%`
+      );
+    } catch (err) {
+      setComposerFeedback(`Impairments error: ${err.message}`, true);
+    }
+  }
 
-    $("sandboxBtn").addEventListener("click", () => {
-      $("sandboxDrawer").hidden = !$("sandboxDrawer").hidden;
-    });
-    $("sandboxCloseBtn").addEventListener("click", () => {
-      $("sandboxDrawer").hidden = true;
+  function wireEvents() {
+    $("exportAdifLink").href = api("/api/export/adif");
+    $("themeBtn").addEventListener("click", cycleTheme);
+    $("toggleDrawerBtn").addEventListener("click", () => toggleDrawer());
+    $("clearFilterBtn").addEventListener("click", clearAllFilters);
+    $("clearEtherBtn").addEventListener("click", () => clearNode($("ether")));
+
+    // Header simulator loss reset pill
+    $("simWarnBtn").addEventListener("click", () => {
+      applyImpairments(CLEAN_IMPAIRMENTS, "Simulator impairments reset to clean.");
     });
 
     // Sandbox sliders live readouts
@@ -3346,24 +3793,6 @@
       $("impDropPctVal").textContent = `${$("impDropPct").value}%`;
     });
 
-    const applyImpairments = async (payload) => {
-      try {
-        const res = await apiFetch("/api/sandbox/impair", {
-          method: "POST",
-          json: payload,
-        });
-        if (res && res.impairments) {
-          state.impairments = res.impairments;
-        } else {
-          state.impairments = payload;
-        }
-        renderSandboxImpairments();
-        setComposerFeedback("Sandbox impairments updated.", false);
-      } catch (err) {
-        setComposerFeedback(`Impairments error: ${err.message}`, true);
-      }
-    };
-
     $("impApplyBtn").addEventListener("click", () => {
       applyImpairments({
         snr_db: Number($("impSnr").value),
@@ -3374,12 +3803,7 @@
     });
 
     $("impResetBtn").addEventListener("click", () => {
-      applyImpairments({
-        snr_db: 40,
-        fade_depth_db: 0,
-        fade_hz: 0,
-        drop_pct: 0,
-      });
+      applyImpairments(CLEAN_IMPAIRMENTS, "Simulator impairments reset to clean.");
     });
 
     // 1-click Sim RX buttons
@@ -3394,8 +3818,10 @@
           json: { action: scenario },
         });
         setComposerFeedback(`Simulated ${scenario}.`, false);
+        logEther("sys", `sim inject: ${scenario}`);
       } catch (err) {
         setComposerFeedback(`Sim error: ${err.message}`, true);
+        logEther("drop", `sim error (${scenario}): ${err.message}`);
       } finally {
         btn.disabled = false;
       }
@@ -3412,6 +3838,7 @@
           method: "POST",
           json: { profile_id: profileId, rig_group: rigGroup },
         });
+        logEther("sys", `rig profile switch: ${profileId}`);
         await loadState();
       } catch (err) {
         setComposerFeedback(`Rig profile error: ${err.message}`, true);
@@ -3434,33 +3861,89 @@
           json: { freq_hz: freqHz, rig_group: rigGroup },
         });
         $("freqInput").value = "";
+        logEther("sys", `rig tune: ${formatFreqHz(freqHz)}`);
         await loadState();
       } catch (err) {
         setComposerFeedback(`Tune error: ${err.message}`, true);
       }
     });
 
-    // Scope filters
-    $("scopeFilters").addEventListener("click", (ev) => {
-      const btn = ev.target.closest("button[data-scope]");
-      if (!btn) return;
-      state.scope = btn.dataset.scope;
-      if (state.scope === "all") {
-        state.filterLinkId = null;
-        state.filterContactId = null;
+    // Hybrid Voice PTT controls
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $("mobRec").hidden = false;
+    }
+    $("rec").addEventListener("contextmenu", (e) => e.preventDefault());
+    $("rec").addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if ($("rec").disabled) return;
+      if (pttLatched || (pttRecorder && pttRecorder.state === "recording")) {
+        stopPttRecording(true);
+        return;
       }
-      renderScopeAndSidebar();
-      renderLinkBusPills();
-      renderTimeline();
+      pttDownAt = Date.now();
+      try {
+        e.target.setPointerCapture(e.pointerId);
+      } catch (_err) {
+        // Ignore pointer capture errors on unsupported devices.
+      }
+      startPttRecording();
+    });
+    $("rec").addEventListener("pointerup", () => {
+      if (!pttRecorder || pttRecorder.state !== "recording") return;
+      if (Date.now() - pttDownAt < 320) {
+        pttLatched = true;
+        $("rec").textContent = "Recording Locked \u2014 Tap to Send";
+        setPttNote("Locked — tap button again to transmit, or Cancel.");
+      } else {
+        stopPttRecording(true);
+      }
+    });
+    $("rec").addEventListener("pointercancel", () => {
+      if (pttRecorder && pttRecorder.state === "recording") {
+        stopPttRecording(false);
+      }
+    });
+    $("recCancelBtn").addEventListener("click", () => stopPttRecording(false));
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Escape" && pttRecorder && pttRecorder.state === "recording") {
+        stopPttRecording(false);
+        return;
+      }
+      if (
+        e.code === "Space" &&
+        !e.repeat &&
+        !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(e.target.tagName)
+      ) {
+        e.preventDefault();
+        startPttRecording();
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (
+        e.code === "Space" &&
+        pttRecorder &&
+        pttRecorder.state === "recording" &&
+        !pttLatched &&
+        !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(e.target.tagName)
+      ) {
+        stopPttRecording(true);
+      }
     });
 
-    $("clearFilterBtn").addEventListener("click", () => {
-      state.scope = "all";
-      state.filterLinkId = null;
-      state.filterContactId = null;
-      renderScopeAndSidebar();
-      renderLinkBusPills();
-      renderTimeline();
+    $("mobAudio").addEventListener("change", async () => {
+      const f = $("mobAudio").files && $("mobAudio").files[0];
+      if (!f) return;
+      await uploadVoiceBlob(f, f.name || "phone.m4a");
+      $("mobAudio").value = "";
+    });
+
+    $("compVoiceFile").addEventListener("change", async () => {
+      const f = $("compVoiceFile").files && $("compVoiceFile").files[0];
+      if (!f) return;
+      $("compVoiceInfo").textContent = `${f.name} (${formatBytes(f.size)})`;
+      await uploadVoiceBlob(f, f.name);
+      $("compVoiceFile").value = "";
     });
 
     // Contact editor
@@ -3497,13 +3980,14 @@
         });
         $("contactEditor").reset();
         $("contactEditor").hidden = true;
+        logEther("sys", `contact saved: ${displayName}`);
         await loadState();
       } catch (err) {
         setComposerFeedback(`Contact save error: ${err.message}`, true);
       }
     });
 
-    // Timeline controls
+    // Traffic feed controls
     $("timelineSearch").addEventListener("input", () => {
       state.searchQuery = $("timelineSearch").value;
       renderTimeline();
@@ -3528,6 +4012,7 @@
     $("compMode").addEventListener("change", async () => {
       const link = getSelectedComposerLink();
       if (!link) return;
+      const prevMode = link.mode;
       const mode = $("compMode").value;
       try {
         const res = await apiFetch(`/api/links/${encodeURIComponent(link.link_id)}/mode`, {
@@ -3538,6 +4023,7 @@
         if (res && res.capabilities) {
           link.capabilities = normalizeCaps(res.capabilities);
         }
+        logEther("sys", `mode ${link.link_id}: ${prevMode || "--"} -> ${mode}`);
         onComposerLinkChange();
       } catch (err) {
         setComposerFeedback(`Mode error: ${err.message}`, true);
@@ -3620,19 +4106,6 @@
       );
     });
 
-    $("compVoiceRecBtn").addEventListener("click", toggleVoiceRecording);
-    $("compVoicePickBtn").addEventListener("click", () => $("compVoiceFile").click());
-    $("compVoiceFile").addEventListener("change", () => {
-      const f = $("compVoiceFile").files && $("compVoiceFile").files[0];
-      if (!f) return;
-      state.composerVoiceBlob = f;
-      state.composerVoiceFilename = f.name;
-      const preview = $("compVoicePreview");
-      preview.src = URL.createObjectURL(f);
-      preview.hidden = false;
-      $("compVoiceInfo").textContent = `${f.name} (${formatBytes(f.size)})`;
-    });
-
     $("compSendBtn").addEventListener("click", sendComposerMessage);
 
     // Tactical quick macros & ICS-213 modal
@@ -3649,11 +4122,6 @@
     // Live FastBW slow-scan video controls
     $("compVideoStartBtn").addEventListener("click", startFastbwVideo);
     $("compVideoStopBtn").addEventListener("click", () => stopFastbwVideo());
-    window.addEventListener("beforeunload", () => {
-      if (fastbwStreaming) {
-        stopFastbwVideo("Stopped");
-      }
-    });
 
     // Forward dialog
     $("fwdCloseBtn").addEventListener("click", () => $("forwardDialog").close());
@@ -3686,6 +4154,13 @@
         errEl.hidden = false;
       }
     });
+
+    window.addEventListener("beforeunload", () => {
+      if (fastbwStreaming) {
+        stopFastbwVideo("Stopped");
+      }
+      releaseMediaResources();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -3701,13 +4176,19 @@
     applyTheme(savedTheme);
     wireEvents();
     renderRadar();
+    setInterval(renderPeersList, 5000);
 
     try {
       await loadState();
+      logEther(
+        "sys",
+        `station ${ownStationCall()} up (${state.links.length} link${state.links.length === 1 ? "" : "s"}${state.sandbox ? ", sandbox" : ""})`
+      );
       connectSse();
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         setComposerFeedback(`Initial load failed: ${err.message}`, true);
+        logEther("drop", `initial load failed: ${err.message}`);
         connectSse();
       }
     }

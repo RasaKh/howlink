@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from werkzeug.serving import make_server
 
 from .config import apply_cli_overrides, load_config
+from .demo import create_dual_demo
 from .plugins import AdapterRegistry
 from .router import HowlinkCore
 from .sandbox import create_sandbox
@@ -48,7 +49,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sandbox",
         action="store_true",
-        help="Run a self-contained ephemeral sandbox with all 8 simulated links.",
+        help="Run a self-contained ephemeral sandbox with all 9 simulated links.",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run the dual-station split-screen demo (ALPHA <-> BRAVO) on /, /alpha/, and /bravo/.",
     )
     parser.add_argument(
         "--config",
@@ -144,7 +150,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "adapters":
         return _cmd_adapters(args.plugin_module)
 
-    if args.sandbox:
+    if args.demo and args.sandbox:
+        parser.error("--demo and --sandbox cannot be combined")
+
+    cleanup_fn = None
+    if args.demo:
+        log_level = (args.log_level or "INFO").upper()
+        logging.basicConfig(
+            level=getattr(logging, log_level, logging.INFO),
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+        host = args.host or "127.0.0.1"
+        port = args.port if args.port is not None else 8080
+        auth_token = _resolve_auth_token(host, args.auth_token, args.allow_unauthenticated)
+        bundle = create_dual_demo(auto_start=True, auth_token=auth_token)
+        wsgi_app = bundle.app
+        cleanup_fn = bundle.stop
+        mode_label = "DUAL DEMO"
+    elif args.sandbox:
         log_level = (args.log_level or "INFO").upper()
         logging.basicConfig(
             level=getattr(logging, log_level, logging.INFO),
@@ -156,6 +179,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         core = create_sandbox(auto_start=True)
         for spec in args.plugin_module:
             core.registry.register_module(spec)
+        wsgi_app = create_app(core, sandbox=True, auth_token=auth_token)
+        cleanup_fn = core.stop
+        mode_label = "SANDBOX"
     else:
         cfg_path = args.config_path or os.environ.get("HOWLINK_CONFIG") or None
         config = load_config(cfg_path)
@@ -175,9 +201,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         auth_token = _resolve_auth_token(host, args.auth_token, args.allow_unauthenticated)
         core = HowlinkCore.from_config(config, plugin_modules=args.plugin_module)
         core.start()
+        wsgi_app = create_app(core, sandbox=False, auth_token=auth_token)
+        cleanup_fn = core.stop
+        mode_label = "LIVE"
 
-    app = create_app(core, sandbox=args.sandbox, auth_token=auth_token)
-    server = make_server(host, port, app, threaded=True)
+    server = make_server(host, port, wsgi_app, threaded=True)
     bound_host, bound_port = server.server_address[:2]
 
     shutdown_started = threading.Event()
@@ -196,12 +224,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGINT, _trigger_shutdown)
         signal.signal(signal.SIGTERM, _trigger_shutdown)
 
-    mode_label = "SANDBOX" if args.sandbox else "LIVE"
     auth_label = "token-auth" if auth_token else "open-loopback"
-    print(
-        f"HOWLINK ({mode_label}, {auth_label}) listening on http://{bound_host}:{bound_port}",
-        file=sys.stderr,
-    )
+    if args.demo:
+        print(
+            f"HOWLINK ({mode_label}, {auth_label}) listening on http://{bound_host}:{bound_port} "
+            f"(ALPHA: /alpha/, BRAVO: /bravo/)",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"HOWLINK ({mode_label}, {auth_label}) listening on http://{bound_host}:{bound_port}",
+            file=sys.stderr,
+        )
 
     try:
         server.serve_forever()
@@ -215,7 +249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             server.server_close()
         except Exception:
             pass
-        core.stop()
+        if cleanup_fn is not None:
+            cleanup_fn()
     return 0
 
 
