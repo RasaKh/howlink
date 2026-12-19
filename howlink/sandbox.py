@@ -18,7 +18,7 @@ from .adapters.fldigi import MockFldigiServer
 from .adapters.js8call import MockJS8CallServer
 from .adapters.meshtastic import SimMeshtasticBus
 from .adapters.reticulum import SimReticulumBus, deterministic_lxmf_hash
-from .adapters.sstv import SSTV_RATE, SstvAdapter
+from .adapters.sstv import SSTV_RATE, SstvAdapter, generate_animated_fastbw_frames
 from .models import (
     Contact,
     ContactEndpoint,
@@ -93,7 +93,16 @@ for raw in sys.stdin:
 """.strip()
 
 SANDBOX_ACTIONS = frozenset(
-    {"sstv_rx", "aprs_beacon", "crowcall_rx", "mesh_rx", "js8_rx", "fldigi_rx"}
+    {
+        "sstv_rx",
+        "fastbw_video",
+        "aprs_beacon",
+        "aprs_wx",
+        "crowcall_rx",
+        "mesh_rx",
+        "js8_rx",
+        "fldigi_rx",
+    }
 )
 
 
@@ -126,6 +135,7 @@ class SandboxController:
         mock_js8: MockJS8CallServer,
         kiss_reflector: KissReflector,
         bob_lxmf_hash: str,
+        mock_aprs_is: Any = None,
         seed: int = 42,
     ) -> None:
         self.core = core
@@ -137,6 +147,7 @@ class SandboxController:
         self.mock_fldigi = mock_fldigi
         self.mock_js8 = mock_js8
         self.kiss_reflector = kiss_reflector
+        self.mock_aprs_is = mock_aprs_is
         self.bob_lxmf_hash = bob_lxmf_hash
 
         self._lock = threading.Lock()
@@ -225,13 +236,17 @@ class SandboxController:
                 "drop_pct": drop_pct,
             }
 
-        if delay_ms > 0.0 and act != "sstv_rx":
+        if delay_ms > 0.0 and act not in ("sstv_rx", "fastbw_video"):
             time.sleep(min(delay_ms / 1000.0, 2.0))
 
         if act == "sstv_rx":
             return self._sim_sstv_rx(seq, **params)
+        if act == "fastbw_video":
+            return self._sim_fastbw_video(seq, **params)
         if act == "aprs_beacon":
             return self._sim_aprs_beacon(seq, **params)
+        if act == "aprs_wx":
+            return self._sim_aprs_wx(seq, **params)
         if act == "crowcall_rx":
             return self._sim_crowcall_rx(seq, **params)
         if act == "mesh_rx":
@@ -283,6 +298,92 @@ class SandboxController:
             "height": spec.height,
             "samples": int(len(wave)),
             "label": label,
+            "dropped": False,
+        }
+
+    def _sim_fastbw_video(self, seq: int, **params: Any) -> dict[str, Any]:
+        count = max(1, min(int(params.get("frames", params.get("count", 3))), 12))
+        label = str(params.get("label") or "HOWLINK")
+        recipient = str(params.get("recipient") or "CQ")
+
+        rig_group = self.core.radio_manager.get_rig("rig0")
+        if rig_group.rig_state().profile_id != "20m_sstv":
+            try:
+                self.core.switch_rig_profile("20m_sstv")
+            except Exception as exc:
+                logger.warning("fastbw_video could not switch rig0 to 20m_sstv: %s", exc)
+
+        frames = generate_animated_fastbw_frames(count=count, label=label)
+        sstv = self.core.get_adapter("sstv0")
+        if not isinstance(sstv, SstvAdapter):
+            raise RuntimeError("sstv0 sandbox adapter is unavailable")
+
+        def _tx() -> None:
+            sstv.send_fastbw_sequence(frames, recipient=recipient)
+            self.sim_channel.flush()
+
+        if params.get("blocking", False):
+            res = sstv.send_fastbw_sequence(frames, recipient=recipient)
+            self.sim_channel.flush()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                sub = sstv._audio_sub
+                if sub is not None and sub.queue.empty():
+                    break
+                time.sleep(0.02)
+            sstv.flush_rx()
+            return {
+                "ok": bool(res.ok),
+                "action": "fastbw_video",
+                "mode": "fastbw",
+                "frames": count,
+                "label": label,
+                "result": res.to_dict(),
+                "dropped": False,
+            }
+
+        threading.Thread(
+            target=_tx, name=f"sandbox-fastbw-video-{seq}", daemon=True
+        ).start()
+        return {
+            "ok": True,
+            "action": "fastbw_video",
+            "mode": "fastbw",
+            "frames": count,
+            "label": label,
+            "dropped": False,
+        }
+
+    def _sim_aprs_wx(self, seq: int, **params: Any) -> dict[str, Any]:
+        if self.mock_aprs_is is None:
+            raise RuntimeError("aprs_is0 mock server is unavailable")
+        call = str(params.get("callsign") or f"EW{1230 + (seq % 100)}").upper()
+        lat = float(params.get("lat", 42.3656 + (seq % 5) * 0.002))
+        lon = float(params.get("lon", -71.0616 - (seq % 5) * 0.002))
+        wx = str(params.get("wx") or "_090/012g020t072r000p000h58b10162").strip()
+        pos = encode_aprs_position(
+            lat,
+            lon,
+            symbol_table="/",
+            symbol_code="_",
+            messaging=False,
+            comment="",
+        )
+        wx_body = wx.lstrip("_") if pos.endswith("_") else wx
+        raw_line = params.get("raw_line")
+        if raw_line:
+            line = str(raw_line).strip()
+        else:
+            line = f"{call}>APRS,TCPIP*:{pos}{wx_body}"
+        self.mock_aprs_is.inject_line(line)
+        return {
+            "ok": True,
+            "action": "aprs_wx",
+            "callsign": call,
+            "lat": lat,
+            "lon": lon,
+            "wx": wx if wx.startswith("_") else f"_{wx}",
+            "line": line,
             "dropped": False,
         }
 
@@ -439,7 +540,7 @@ def _seed_contacts(core: HowlinkCore, bob_lxmf_hash: str) -> None:
 
 
 def create_sandbox(*, seed: int = 42, auto_start: bool = False) -> HowlinkCore:
-    """Create a self-contained ephemeral HOWLINK sandbox with all 8 simulated links."""
+    """Create a self-contained ephemeral HOWLINK sandbox with all 9 simulated links."""
     tmpdir = tempfile.TemporaryDirectory(prefix="howlink-sandbox-")
     sandbox_id = f"sb-{new_id()[:8]}"
 
@@ -520,6 +621,11 @@ def create_sandbox(*, seed: int = 42, auto_start: bool = False) -> HowlinkCore:
     kiss_reflector = KissReflector(host="127.0.0.1", port=0, echo_self=False).start()
     core.add_cleanup_hook(kiss_reflector.stop)
 
+    from .adapters.aprs_is import AprsIsAdapter, MockAprsIsServer
+
+    mock_aprs_is = MockAprsIsServer(host="127.0.0.1", port=0).start()
+    core.add_cleanup_hook(mock_aprs_is.stop)
+
     # Isolated in-process simulation buses.
     crowcall_bus = SimCrowcallBus(name=sandbox_id)
     mesh_bus = SimMeshtasticBus(name=sandbox_id)
@@ -527,7 +633,7 @@ def create_sandbox(*, seed: int = 42, auto_start: bool = False) -> HowlinkCore:
     bob_lxmf_hash = deterministic_lxmf_hash("sandbox:bob")
     lxmf_bus.register(bob_lxmf_hash, _SimLxmfPeer())  # type: ignore[arg-type]
 
-    # Register all 8 adapters.
+    # Register all 9 adapters.
     core.register_adapter(
         "crowcall0",
         "crowcall",
@@ -641,6 +747,21 @@ def create_sandbox(*, seed: int = 42, auto_start: bool = False) -> HowlinkCore:
         },
         ownership=AdapterOwnership.INDEPENDENT,
     )
+    aprs_is_adapter = AprsIsAdapter(
+        "aprs_is0",
+        {
+            "callsign": "W1HOW-10",
+            "host": "127.0.0.1",
+            "port": mock_aprs_is.port,
+            "reconnect_backoff_s": 0.5,
+        },
+        core.make_adapter_context("aprs_is0", "aprs_is"),
+    )
+    core.register_adapter(
+        "aprs_is0",
+        aprs_is_adapter,
+        ownership=AdapterOwnership.INDEPENDENT,
+    )
 
     # Register 5 rig profiles.
     profiles = (
@@ -718,6 +839,7 @@ def create_sandbox(*, seed: int = 42, auto_start: bool = False) -> HowlinkCore:
         mock_fldigi=mock_fldigi,
         mock_js8=mock_js8,
         kiss_reflector=kiss_reflector,
+        mock_aprs_is=mock_aprs_is,
         bob_lxmf_hash=bob_lxmf_hash,
         seed=seed,
     )

@@ -7,6 +7,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any, ClassVar, Optional
 
 import numpy as np
@@ -31,6 +32,8 @@ from ..sstv_dsp import (
     DecodedScanline,
     SstvDemodulator,
     SstvModulator,
+    _FONT_5X7,
+    _draw_text,
     generate_test_pattern,
     get_mode_spec,
     load_and_resize,
@@ -40,6 +43,84 @@ logger = logging.getLogger(__name__)
 
 SSTV_RATE = 8000
 HUB_RATE = 48000
+
+
+def generate_animated_fastbw_frames(
+    count: int = 3, label: str = "HOWLINK"
+) -> list[np.ndarray]:
+    """Generate ``count`` 64x48 grayscale frames with a moving sweep bar and frame number."""
+    n = int(count)
+    if n < 1:
+        raise ValueError(f"count must be >= 1, got {count!r}")
+
+    spec = get_mode_spec("fastbw")
+    w, h = spec.width, spec.height
+    bar_w = 8
+    max_bar_x = max(0, w - bar_w)
+    clean_label = "".join(
+        ch if ch in _FONT_5X7 else " " for ch in str(label or "HOWLINK").strip().upper()
+    ).strip()[:10]
+
+    frames: list[np.ndarray] = []
+    for idx in range(n):
+        img = np.full((h, w), 18, dtype=np.uint8)
+
+        # Top registration wedge and alignment ticks.
+        for step in range(8):
+            x0 = (step * w) // 8
+            x1 = ((step + 1) * w) // 8
+            img[2:6, x0:x1] = int(round(32 + step * (223.0 / 7.0)))
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            cx = min(w - 1, max(0, int(round(frac * (w - 1)))))
+            img[0:2, cx] = 255
+            img[h - 2 : h, cx] = 255
+            img[6:35, cx] = 48
+        img[20, :] = 44
+
+        # Moving bright sweep bar with trailing fade tail.
+        bar_x = (max_bar_x // 2) if n == 1 else int(round(idx * max_bar_x / float(n - 1)))
+        for tail_off, lum in ((4, 64), (3, 96), (2, 136), (1, 184)):
+            tx = bar_x - tail_off
+            if 0 <= tx < w:
+                img[7:34, tx] = lum
+        img[7:34, bar_x : min(w, bar_x + bar_w)] = 250
+        # Moving diagonal notch inside the bar for row-by-row motion cue.
+        notch_y = 9 + ((idx * 19) // max(1, n))
+        img[notch_y : min(34, notch_y + 3), bar_x : min(w, bar_x + bar_w)] = 36
+
+        # Crisp frame counter badge (F1, F2, F3, ...).
+        tag = f"F{idx + 1}"
+        scale = 2 if len(tag) <= 4 else 1
+        tw = max(1, len(tag) * 6 * scale - scale)
+        th = 7 * scale
+        tx = max(2, (w - tw) // 2)
+        ty = 13 if scale == 2 else 17
+        bx0 = max(0, tx - 3)
+        bx1 = min(w, tx + tw + 3)
+        by0 = max(6, ty - 2)
+        by1 = min(35, ty + th + 2)
+        img[by0:by1, bx0:bx1] = 12
+        img[by0, bx0:bx1] = 185
+        img[by1 - 1, bx0:bx1] = 185
+        img[by0:by1, bx0] = 185
+        img[by0:by1, bx1 - 1] = 185
+        _draw_text(img, tag, tx, ty, scale, 255)
+
+        # Bottom label band.
+        img[36:h, :] = 14
+        img[36, :] = 96
+        if clean_label:
+            lw = max(1, len(clean_label) * 6 - 1)
+            lx = max(1, (w - lw) // 2)
+            _draw_text(img, clean_label, lx, 39, 1, 235)
+        img[0:4, 0:2] = 255
+        img[0:4, w - 2 : w] = 255
+        img[h - 4 : h, 0:2] = 255
+        img[h - 4 : h, w - 2 : w] = 255
+
+        frames.append(img)
+
+    return frames
 
 
 class _Decimator6x:
@@ -558,6 +639,166 @@ class SstvAdapter(LinkAdapter):
                         "height": spec.height,
                         "duration_s": round(dur_s, 3),
                         "vis_code": spec.vis_code if include_vis else None,
+                    },
+                )
+            except Exception as exc:
+                return SendResult(ok=False, status=EnvelopeStatus.FAILED, error=str(exc))
+            finally:
+                self._active_lease = None
+                self._tx_busy = False
+                if lease is not None:
+                    try:
+                        lease.release()
+                    except Exception:
+                        pass
+
+    def send_fastbw_sequence(
+        self,
+        frames: Sequence[bytes | np.ndarray],
+        *,
+        recipient: str = "CQ",
+        max_tx_s: float = 60.0,
+    ) -> SendResult:
+        """Stream multiple back-to-back phase-continuous FASTBW frames under one RadioLease."""
+        frame_list = list(frames)
+        if not frame_list:
+            return SendResult(
+                ok=False,
+                status=EnvelopeStatus.FAILED,
+                error="no frames provided",
+            )
+        eff_max_tx_s = float(max_tx_s)
+        if eff_max_tx_s <= 0.0:
+            return SendResult(
+                ok=False,
+                status=EnvelopeStatus.FAILED,
+                error=f"max_tx_s must be positive, got {max_tx_s!r}",
+            )
+
+        spec = get_mode_spec("fastbw")
+        norm_recip = normalize_address("sstv", recipient) or "CQ"
+        mod = SstvModulator(sample_rate=SSTV_RATE, amplitude=self._modulator.amplitude)
+        segments: list[np.ndarray] = []
+        try:
+            for item in frame_list:
+                img = load_and_resize(item, spec.width, spec.height, color=False)
+                # Zero VIS, 30 ms v-sync, continuous carrier phase and fractional clock.
+                segments.append(mod.encode_frame(img, mode="fastbw", include_vis=False))
+            waveform = np.concatenate(segments).astype(np.float32) if len(segments) > 1 else segments[0].astype(np.float32)
+        except Exception as exc:
+            return SendResult(ok=False, status=EnvelopeStatus.FAILED, error=str(exc))
+
+        dur_s = len(waveform) / float(SSTV_RATE)
+        if dur_s > eff_max_tx_s:
+            return SendResult(
+                ok=False,
+                status=EnvelopeStatus.FAILED,
+                error=f"sequence duration {dur_s:.2f}s exceeds max_tx_s={eff_max_tx_s:.2f}s",
+            )
+
+        hub, sim = self._resolve_audio()
+        if hub is None and sim is None and not self._use_sounddevice:
+            return SendResult(
+                ok=False,
+                status=EnvelopeStatus.FAILED,
+                error="no audio hub, sim channel, or sounddevice output configured",
+            )
+
+        with self._tx_lock:
+            self._tx_abort.clear()
+            lease: Any = None
+            aborted = False
+            try:
+                if self.ctx.radio_manager is not None:
+                    try:
+                        lease = self.ctx.radio_manager.acquire_tx(
+                            self._radio_group,
+                            f"sstv:{self.link_id}",
+                            tot_s=eff_max_tx_s,
+                        )
+                    except KeyError:
+                        lease = None
+                    except Exception as exc:
+                        return SendResult(ok=False, status=EnvelopeStatus.FAILED, error=str(exc))
+
+                self._active_lease = lease
+                if lease is not None and self._tx_abort.is_set():
+                    try:
+                        cancelled = getattr(lease, "cancelled", None)
+                        if cancelled is not None:
+                            cancelled.set()
+                    except Exception:
+                        pass
+                self._tx_busy = True
+
+                if hub is not None and lease is not None:
+                    res = hub.play_tx(
+                        waveform,
+                        SSTV_RATE,
+                        lease,
+                        lead_ms=self._lead_ms,
+                        tail_ms=self._tail_ms,
+                        tx_gain=self._tx_gain,
+                    )
+                    aborted = bool(res.get("aborted", False))
+                elif sim is not None:
+                    pad_lead = np.zeros(
+                        max(0, int(round(SSTV_RATE * max(0, self._lead_ms) / 1000.0))),
+                        dtype=np.float32,
+                    )
+                    pad_tail = np.zeros(
+                        max(0, int(round(SSTV_RATE * max(0, self._tail_ms) / 1000.0))),
+                        dtype=np.float32,
+                    )
+                    full = np.concatenate([pad_lead, waveform * self._tx_gain, pad_tail])
+                    chunk_n = max(1, SSTV_RATE // 50)
+                    for off in range(0, len(full), chunk_n):
+                        if self._tx_abort.is_set() or (
+                            lease is not None and lease.cancelled.is_set()
+                        ):
+                            aborted = True
+                            break
+                        sim.transmit(full[off : off + chunk_n], SSTV_RATE, pace=False)
+                    sim.end_tx()
+                    if not aborted:
+                        sim.flush()
+                elif hub is not None:
+                    class _StubLease:
+                        cancelled = self._tx_abort
+                        abort_reason: Optional[str] = "aborted"
+
+                    res = hub.play_tx(
+                        waveform,
+                        SSTV_RATE,
+                        _StubLease(),  # type: ignore[arg-type]
+                        lead_ms=self._lead_ms,
+                        tail_ms=self._tail_ms,
+                        tx_gain=self._tx_gain,
+                    )
+                    aborted = bool(res.get("aborted", False))
+                elif self._use_sounddevice:
+                    aborted = self._play_sounddevice_tx(waveform, lease)
+
+                if aborted:
+                    return SendResult(
+                        ok=False,
+                        status=EnvelopeStatus.ABORTED,
+                        error="SSTV fastbw sequence aborted",
+                    )
+                self._frames_tx += len(frame_list)
+                return SendResult(
+                    ok=True,
+                    transport_id=new_id(),
+                    status=EnvelopeStatus.SENT,
+                    rf_meta={
+                        "mode": "fastbw",
+                        "recipient": norm_recip,
+                        "frames": len(frame_list),
+                        "width": spec.width,
+                        "height": spec.height,
+                        "duration_s": round(dur_s, 3),
+                        "vis_code": None,
+                        "max_tx_s": eff_max_tx_s,
                     },
                 )
             except Exception as exc:

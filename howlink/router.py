@@ -43,7 +43,7 @@ from .store import ArtifactStore, Store
 logger = logging.getLogger(__name__)
 
 _KNOWN_SCHEMES = frozenset(
-    {"crowcall", "aprs", "fldigi", "js8call", "meshtastic", "lxmf", "sstv", "pipe"}
+    {"crowcall", "aprs", "aprs_is", "fldigi", "js8call", "meshtastic", "lxmf", "sstv", "pipe"}
 )
 
 _DEFAULT_RIG_PASSBAND = {
@@ -992,6 +992,153 @@ class HowlinkCore:
         )
         final = self.store.get_envelope(saved.id)
         return final if final is not None else saved
+
+    def send_macro(
+        self,
+        link_id: str,
+        macro_id: str,
+        *,
+        contact_id: str | None = None,
+        recipient: str = "",
+        note: str = "",
+    ) -> tuple[Envelope, str, bool]:
+        """Format and send a tactical emcomm macro; escalates emergency priority."""
+        from .emcomm import TACTICAL_MACROS, format_macro
+
+        key = str(macro_id or "").strip().lower()
+        if key not in TACTICAL_MACROS:
+            supported = ", ".join(sorted(TACTICAL_MACROS))
+            raise ValueError(f"unknown macro_id {macro_id!r}; expected one of: {supported}")
+
+        adapter, contact, norm_recip = self.resolve_recipient(
+            link_id=link_id,
+            contact_id=contact_id,
+            recipient=recipient,
+        )
+        station = self.config.station if self.config is not None else None
+        try:
+            max_bytes = adapter.capabilities().max_text_bytes
+        except Exception:
+            max_bytes = None
+        text, is_emergency = format_macro(
+            key,
+            callsign=self.station_callsign,
+            grid=station.grid if station is not None else "",
+            lat=station.latitude if station is not None else None,
+            lon=station.longitude if station is not None else None,
+            note=note,
+            max_bytes=max_bytes,
+        )
+        meta: dict[str, Any] = {"macro_id": key}
+        raw_meta: dict[str, Any] = {"macro_id": key, "is_emergency": is_emergency}
+        if is_emergency:
+            meta["priority"] = "emergency"
+            raw_meta["priority"] = "emergency"
+
+        env = self.send_message(
+            link_id=adapter.link_id,
+            contact_id=contact.id if contact is not None else None,
+            recipient=norm_recip,
+            kind=EnvelopeKind.TEXT,
+            text=text,
+            meta=meta,
+            raw_meta=raw_meta,
+        )
+        return env, text, is_emergency
+
+    def send_ics213(
+        self,
+        link_id: str,
+        fields: dict[str, Any],
+        *,
+        contact_id: str | None = None,
+        recipient: str = "",
+    ) -> tuple[Envelope, str]:
+        """Encode and send an ICS-213 form (FLMSG on fldigi, compact elsewhere)."""
+        from .emcomm import Ics213Message, encode_ics213_compact, encode_ics213_flmsg
+
+        if not isinstance(fields, dict):
+            raise ValueError("ICS-213 fields must be a dict")
+        adapter, contact, norm_recip = self.resolve_recipient(
+            link_id=link_id,
+            contact_id=contact_id,
+            recipient=recipient,
+        )
+        date_str = str(fields.get("date_str") or fields.get("date") or "")
+        time_str = str(fields.get("time_str") or fields.get("time") or "")
+        msg = Ics213Message(
+            incident_name=str(fields.get("incident_name") or ""),
+            to_name=str(fields.get("to_name") or ""),
+            to_position=str(fields.get("to_position") or ""),
+            from_name=str(fields.get("from_name") or ""),
+            from_position=str(fields.get("from_position") or ""),
+            subject=str(fields.get("subject") or ""),
+            date_str=date_str,
+            time_str=time_str,
+            message=str(fields.get("message") or ""),
+            approved_by=str(fields.get("approved_by") or ""),
+            reply=str(fields.get("reply") or ""),
+        )
+        if adapter.kind.lower() == "fldigi":
+            fmt = "flmsg"
+            text = encode_ics213_flmsg(msg)
+        else:
+            fmt = "compact"
+            try:
+                max_bytes = adapter.capabilities().max_text_bytes
+            except Exception:
+                max_bytes = None
+            text = encode_ics213_compact(msg, max_bytes=max_bytes)
+
+        meta: dict[str, Any] = {"form": "ics213", "format": fmt}
+        raw_meta: dict[str, Any] = {
+            "form": "ics213",
+            "format": fmt,
+            "incident_name": msg.incident_name,
+            "subject": msg.subject,
+        }
+        env = self.send_message(
+            link_id=adapter.link_id,
+            contact_id=contact.id if contact is not None else None,
+            recipient=norm_recip,
+            kind=EnvelopeKind.TEXT,
+            text=text,
+            meta=meta,
+            raw_meta=raw_meta,
+        )
+        return env, fmt
+
+    def export_adif(self, *, limit: int = 1000, link_id: str | None = None) -> str:
+        """Export stored envelopes as an ADIF logbook string."""
+        from .export import export_adif as _export_adif
+
+        envs = self.store.list_envelopes(
+            link_id=link_id, limit=max(1, min(int(limit), 1000))
+        )
+        station_grid = self.config.station.grid if self.config is not None else ""
+        return _export_adif(
+            envs,
+            station_call=self.station_callsign,
+            station_grid=station_grid,
+        )
+
+    def export_json(self, *, limit: int = 1000, link_id: str | None = None) -> str:
+        """Export stored envelopes as a JSON logbook string."""
+        from .export import export_json as _export_json
+
+        envs = self.store.list_envelopes(
+            link_id=link_id, limit=max(1, min(int(limit), 1000))
+        )
+        contacts = self.store.list_contacts()
+        station = {
+            "callsign": self.station_callsign,
+            "ssid": self.config.station.ssid if self.config else 0,
+            "grid": self.config.station.grid if self.config else "",
+            "latitude": self.config.station.latitude if self.config else None,
+            "longitude": self.config.station.longitude if self.config else None,
+            "licensed": bool(self.config.station.licensed) if self.config else False,
+        }
+        return _export_json(envs, contacts=contacts, station=station)
 
     def forward_envelope(
         self,

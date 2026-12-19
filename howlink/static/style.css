@@ -548,6 +548,45 @@ button.danger {
   color: var(--alarm);
 }
 
+button.danger-solid {
+  background: var(--alarm);
+  border-color: var(--alarm);
+  color: #fff;
+  font-weight: 700;
+}
+
+button.danger-solid:hover:not(:disabled) {
+  border-color: var(--phosphor);
+  color: #fff;
+  filter: brightness(1.08);
+}
+
+a.btn-link {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: var(--raised);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 6px 10px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.2;
+}
+
+a.btn-link:hover {
+  border-color: var(--patina);
+  color: var(--phosphor);
+}
+
+a.btn-link.small {
+  padding: 3px 7px;
+  font-size: 10px;
+}
+
 button.small {
   padding: 3px 7px;
   font-size: 10px;
@@ -950,6 +989,10 @@ textarea {
   border-left-color: var(--alarm);
 }
 
+.env-card.telemetry {
+  border-left-color: var(--brass);
+}
+
 .env-head {
   display: flex;
   align-items: center;
@@ -1053,6 +1096,80 @@ textarea {
   font-weight: 700;
 }
 
+.env-wx-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.env-wx-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--dim);
+}
+
+.env-wx-badge {
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: var(--raised);
+  border: 1px solid var(--brass);
+  color: var(--brass);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.env-wx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+
+.env-wx-metric {
+  background: var(--chassis);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.env-wx-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.env-wx-value {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--phosphor);
+}
+
+.env-wx-sub {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--patina);
+}
+
+.env-wx-raw {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  word-break: break-word;
+}
+
 .env-audio {
   width: 100%;
   height: 34px;
@@ -1087,6 +1204,29 @@ textarea {
 }
 
 /* Composer */
+.macro-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--chassis);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+
+.macro-label {
+  margin-right: 2px;
+}
+
+.video-stream-row {
+  padding: 6px 8px;
+  background: var(--chassis);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+
 .composer-grid {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr 1fr;

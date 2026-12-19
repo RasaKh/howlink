@@ -902,6 +902,191 @@ def create_app(
         return jsonify({"ok": True, "deleted": rule_id})
 
     # ------------------------------------------------------------------
+    # Export, EmComm macros / ICS-213, and SSTV fastbw video
+    # ------------------------------------------------------------------
+    @app.route("/api/export/adif", methods=["GET"])
+    def _export_adif():
+        link_id = request.args.get("link_id") or None
+        raw_limit = request.args.get("limit", "1000")
+        try:
+            limit = max(1, min(int(raw_limit), 1000))
+        except ValueError:
+            return jsonify({"error": "invalid limit"}), 400
+        body = core.export_adif(limit=limit, link_id=link_id)
+        resp = Response(body, mimetype="text/plain; charset=utf-8")
+        resp.headers["Content-Disposition"] = 'attachment; filename="howlink-logbook.adi"'
+        resp.headers["Content-Security-Policy"] = ARTIFACT_CSP
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    @app.route("/api/export/json", methods=["GET"])
+    def _export_json():
+        link_id = request.args.get("link_id") or None
+        raw_limit = request.args.get("limit", "1000")
+        try:
+            limit = max(1, min(int(raw_limit), 1000))
+        except ValueError:
+            return jsonify({"error": "invalid limit"}), 400
+        body = core.export_json(limit=limit, link_id=link_id)
+        resp = Response(body, mimetype="application/json")
+        resp.headers["Content-Disposition"] = 'attachment; filename="howlink-logbook.json"'
+        resp.headers["Content-Security-Policy"] = ARTIFACT_CSP
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    @app.route("/api/emcomm/macro", methods=["POST"])
+    def _emcomm_macro():
+        try:
+            body = _json_body()
+            assert_no_runtime_daemon_override(body)
+        except (ValueError, ConfigValidationError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        link_id = str(body.get("link_id") or "").strip()
+        macro_id = str(body.get("macro_id") or "").strip()
+        if not link_id or not macro_id:
+            return jsonify({"error": "link_id and macro_id are required"}), 400
+        contact_id = str(body["contact_id"]).strip() if body.get("contact_id") else None
+        recipient = str(body.get("recipient") or "")
+        note = str(body.get("note") or "")
+
+        try:
+            env, text, emergency = core.send_macro(
+                link_id,
+                macro_id,
+                contact_id=contact_id,
+                recipient=recipient,
+                note=note,
+            )
+        except KeyError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        ok = env.status not in (EnvelopeStatus.FAILED, EnvelopeStatus.ABORTED)
+        return (
+            jsonify(
+                {
+                    "ok": ok,
+                    "envelope": env.to_dict(),
+                    "text": text,
+                    "emergency": bool(emergency),
+                }
+            ),
+            (201 if ok else 502),
+        )
+
+    @app.route("/api/emcomm/ics213", methods=["POST"])
+    def _emcomm_ics213():
+        try:
+            body = _json_body()
+            assert_no_runtime_daemon_override(body)
+        except (ValueError, ConfigValidationError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        link_id = str(body.get("link_id") or "").strip()
+        if not link_id:
+            return jsonify({"error": "link_id is required"}), 400
+        contact_id = str(body["contact_id"]).strip() if body.get("contact_id") else None
+        recipient = str(body.get("recipient") or "")
+
+        required_fields = ("incident_name", "to_name", "from_name", "subject", "message")
+        missing = [k for k in required_fields if not str(body.get(k) or "").strip()]
+        if missing:
+            return jsonify({"error": f"missing required ICS-213 fields: {', '.join(missing)}"}), 400
+
+        fields = {
+            k: v for k, v in body.items() if k not in ("link_id", "contact_id", "recipient")
+        }
+        try:
+            env, fmt = core.send_ics213(
+                link_id,
+                fields,
+                contact_id=contact_id,
+                recipient=recipient,
+            )
+        except KeyError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        ok = env.status not in (EnvelopeStatus.FAILED, EnvelopeStatus.ABORTED)
+        return (
+            jsonify(
+                {
+                    "ok": ok,
+                    "envelope": env.to_dict(),
+                    "format": fmt,
+                }
+            ),
+            (201 if ok else 502),
+        )
+
+    @app.route("/api/sstv/video", methods=["POST"])
+    def _sstv_video():
+        from .adapters.sstv import SstvAdapter, generate_animated_fastbw_frames
+
+        try:
+            body = _json_body()
+            assert_no_runtime_daemon_override(body)
+        except (ValueError, ConfigValidationError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        link_id = str(body.get("link_id") or "").strip()
+        if not link_id:
+            return jsonify({"error": "link_id is required"}), 400
+        adapter = core.get_adapter(link_id)
+        if adapter is None:
+            return jsonify({"error": f"link {link_id!r} not found"}), 404
+        if not isinstance(adapter, SstvAdapter):
+            return jsonify({"error": f"link {link_id!r} is not an SSTV adapter"}), 400
+
+        recipient = str(body.get("recipient") or "CQ").strip() or "CQ"
+        try:
+            max_tx_s = float(body.get("max_tx_s", 60.0))
+        except (TypeError, ValueError):
+            return jsonify({"error": "invalid max_tx_s"}), 400
+        if max_tx_s <= 0.0 or max_tx_s > 120.0:
+            return jsonify({"error": "max_tx_s must be in (0, 120]"}), 400
+
+        frames: list[Any]
+        if body.get("frames_b64") is not None:
+            raw_frames = body["frames_b64"]
+            if not isinstance(raw_frames, list) or not raw_frames:
+                return jsonify({"error": "frames_b64 must be a non-empty list"}), 400
+            frames = []
+            for item in raw_frames:
+                try:
+                    frames.append(base64.b64decode(str(item), validate=True))
+                except (binascii.Error, ValueError):
+                    return jsonify({"error": "invalid base64 entry in frames_b64"}), 400
+        else:
+            raw_demo = body.get("demo_frames", 3)
+            try:
+                demo_count = int(raw_demo)
+            except (TypeError, ValueError):
+                return jsonify({"error": "invalid demo_frames"}), 400
+            if demo_count < 1 or demo_count > 30:
+                return jsonify({"error": "demo_frames must be between 1 and 30"}), 400
+            label = str(body.get("label") or core.station_callsign or "HOWLINK")
+            frames = generate_animated_fastbw_frames(count=demo_count, label=label)
+
+        result = adapter.send_fastbw_sequence(frames, recipient=recipient, max_tx_s=max_tx_s)
+        status_code = 201 if result.ok else (
+            409 if result.status == EnvelopeStatus.ABORTED else 502
+        )
+        return (
+            jsonify(
+                {
+                    "ok": result.ok,
+                    "frames": len(frames),
+                    "result": result.to_dict(),
+                }
+            ),
+            status_code,
+        )
+
+    # ------------------------------------------------------------------
     # Sandbox endpoints (strictly 403 when sandbox=False)
     # ------------------------------------------------------------------
     @app.route("/api/sandbox/impair", methods=["POST"])

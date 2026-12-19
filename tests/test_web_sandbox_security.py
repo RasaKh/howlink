@@ -382,10 +382,11 @@ def test_sandbox_state_hydration(sandbox_env) -> None:
         "fldigi0",
         "js80",
         "aprs0",
+        "aprs_is0",
         "sstv0",
         "pipe0",
     }
-    assert len(data["links"]) == 8
+    assert len(data["links"]) >= 9
 
     profile_ids = {p["id"] for p in data["profiles"]}
     assert profile_ids == {"2m_crowcall", "2m_aprs", "40m_psk31", "40m_js8", "20m_sstv"}

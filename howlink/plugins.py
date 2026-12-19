@@ -26,6 +26,7 @@ BUILTIN_ADAPTERS: dict[str, str] = {
     "fldigi": "howlink.adapters.fldigi:FldigiAdapter",
     "js8call": "howlink.adapters.js8call:Js8CallAdapter",
     "aprs": "howlink.adapters.aprs:AprsAdapter",
+    "aprs_is": "howlink.adapters.aprs_is:AprsIsAdapter",
     "meshtastic": "howlink.adapters.meshtastic:MeshtasticAdapter",
     "lxmf": "howlink.adapters.reticulum:ReticulumAdapter",
     "sstv": "howlink.adapters.sstv:SstvAdapter",

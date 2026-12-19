@@ -58,6 +58,37 @@ class _TimeoutTransport(Transport):
 def _parse_flmsg(body: str) -> dict[str, Any]:
     """Extract header/field metadata from an flmsg payload block."""
     fields: dict[str, str] = {}
+    # Standard NBEMS .k2s format: :tag:len\nvalue (or :tag:len value)
+    pos = 0
+    n = len(body)
+    while pos < n:
+        idx = body.find(":", pos)
+        if idx < 0:
+            break
+        # Must start at beginning of line (or string)
+        if idx > 0 and body[idx - 1] not in ("\n", "\r"):
+            pos = idx + 1
+            continue
+        colon2 = body.find(":", idx + 1)
+        if colon2 < 0 or colon2 - idx > 24:
+            pos = idx + 1
+            continue
+        tag = body[idx + 1 : colon2].strip().lower()
+        nl = body.find("\n", colon2 + 1)
+        sp = body.find(" ", colon2 + 1)
+        sep = nl if (sp < 0 or (0 <= nl < sp)) else sp
+        if sep < 0:
+            break
+        len_str = body[colon2 + 1 : sep].strip()
+        if tag and len_str.isdigit():
+            val_len = int(len_str)
+            val_start = sep + 1
+            val = body[val_start : val_start + val_len].strip()
+            if tag not in fields:
+                fields[tag] = val
+            pos = val_start + val_len
+        else:
+            pos = colon2 + 1
     for match in _FLMSG_TAG_RE.finditer(body):
         key = match.group(1).strip().lower()
         val = match.group(2).strip()

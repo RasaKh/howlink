@@ -20,6 +20,7 @@
         </span>
         <span class="pill sandbox" id="sandboxBadge" hidden>SANDBOX</span>
         <div class="topbar-controls">
+          <a class="btn-link small" id="exportAdifLink" href="/api/export/adif" download="howlink-logbook.adi">Export ADIF</a>
           <button type="button" id="sandboxBtn" hidden>Impairments</button>
           <button type="button" id="themeBtn">Theme: Dusk</button>
         </div>
@@ -123,6 +124,8 @@
         <button type="button" class="small" data-sim="mesh_rx">Mesh RX</button>
         <button type="button" class="small" data-sim="js8_rx">JS8 RX</button>
         <button type="button" class="small" data-sim="fldigi_rx">Fldigi RX</button>
+        <button type="button" class="small" data-sim="fastbw_video">Sim FastBW Video (3f)</button>
+        <button type="button" class="small" data-sim="aprs_wx">Sim APRS WX</button>
       </div>
     </section>
 
@@ -216,6 +219,14 @@
             <span class="hint" id="compCapsSummary"></span>
           </div>
 
+          <div class="macro-bar" id="macroBar" role="group" aria-label="Tactical quick macros">
+            <span class="hint macro-label">Quick Macros:</span>
+            <button type="button" class="small primary" data-macro="checkin_ok" id="macroCheckinBtn">Check-In OK</button>
+            <button type="button" class="small" data-macro="cq_call" id="macroCqBtn">CQ</button>
+            <button type="button" class="small danger-solid" data-macro="need_help_sos" id="macroSosBtn">! SOS</button>
+            <button type="button" class="small" id="ics213OpenBtn">ICS-213 Form</button>
+          </div>
+
           <div class="composer-grid">
             <label class="field-label">
               <span>Target Contact</span>
@@ -262,6 +273,11 @@
               <button type="button" class="small primary" id="compImageShrinkBtn" hidden>Shrink for RF (~4 KB)</button>
               <span class="hint shrink-status" id="compImageShrinkStatus" hidden></span>
               <span class="hint" id="compImageFileName">No image selected (SSTV sends test pattern if empty)</span>
+            </div>
+            <div class="topbar-row video-stream-row">
+              <button type="button" class="small primary" id="compVideoStartBtn">Stream FastBW Video</button>
+              <button type="button" class="small danger-solid" id="compVideoStopBtn" disabled>Stop Video</button>
+              <span class="hint" id="compVideoStatus">Idle (64x48 grayscale, 3 frames/batch)</span>
             </div>
             <div class="sstv-wrap">
               <canvas class="sstv-canvas" id="compImagePreview" width="160" height="120"></canvas>
@@ -387,6 +403,61 @@
         <button type="button" class="primary" id="fwdConfirmBtn">Forward Message</button>
       </div>
     </div>
+  </dialog>
+
+  <!-- ICS-213 General Message Modal -->
+  <dialog id="ics213Dialog">
+    <div class="dialog-head">
+      <h2 class="card-title">ICS-213 General Message</h2>
+      <button type="button" class="small" id="ics213CloseBtn">Close</button>
+    </div>
+    <form class="dialog-body" id="ics213Form">
+      <div class="summary-box" id="ics213TargetSummary"></div>
+
+      <label class="field-label">
+        <span>Incident Name</span>
+        <input type="text" id="icsIncidentName" name="incident_name" placeholder="e.g. River Flood Exercise" required>
+      </label>
+
+      <div class="form-row-2">
+        <label class="field-label">
+          <span>To (Name)</span>
+          <input type="text" id="icsToName" name="to_name" placeholder="Recipient name or callsign" required>
+        </label>
+        <label class="field-label">
+          <span>To (Position, optional)</span>
+          <input type="text" id="icsToPosition" name="to_position" placeholder="e.g. Operations Chief">
+        </label>
+      </div>
+
+      <div class="form-row-2">
+        <label class="field-label">
+          <span>From (Name)</span>
+          <input type="text" id="icsFromName" name="from_name" placeholder="Sender name or callsign" required>
+        </label>
+        <label class="field-label">
+          <span>From (Position, optional)</span>
+          <input type="text" id="icsFromPosition" name="from_position" placeholder="e.g. Net Control">
+        </label>
+      </div>
+
+      <label class="field-label">
+        <span>Subject</span>
+        <input type="text" id="icsSubject" name="subject" placeholder="Brief message subject" required>
+      </label>
+
+      <label class="field-label">
+        <span>Message</span>
+        <textarea id="icsMessage" name="message" placeholder="Enter ICS-213 message text..." required></textarea>
+      </label>
+
+      <div class="error-text" id="ics213Error" hidden></div>
+
+      <div class="dialog-actions">
+        <button type="button" id="ics213CancelBtn">Cancel</button>
+        <button type="submit" class="primary" id="ics213SubmitBtn">Transmit ICS-213</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- Auth Login Modal -->

@@ -52,6 +52,14 @@
   let recChunks = [];
   let recStartTs = 0;
 
+  // Live FastBW slow-scan video streamer state
+  let fastbwStreaming = false;
+  let fastbwAbort = null;
+  let fastbwStream = null;
+  let fastbwVideoEl = null;
+  let fastbwBatchCount = 0;
+  let fastbwFrameCount = 0;
+
   // ---------------------------------------------------------------------------
   // Safe DOM helpers (zero HTML-string injection)
   // ---------------------------------------------------------------------------
@@ -1468,9 +1476,100 @@
     return true;
   }
 
+  function buildWxCard(wx, env) {
+    const cardBox = el("div", { className: "env-wx-card" });
+    const head = el(
+      "div",
+      { className: "env-wx-head" },
+      el("span", { className: "env-wx-badge", textContent: "WX TELEMETRY" })
+    );
+
+    const pos = extractPosition(env);
+    if (pos) {
+      head.appendChild(
+        el("span", {
+          textContent: `${pos.lat.toFixed(4)}, ${pos.lon.toFixed(4)} (${toMaidenhead6(pos.lat, pos.lon)})`,
+        })
+      );
+    }
+    if (wx && wx.timestamp) {
+      head.appendChild(el("span", { textContent: `t:${wx.timestamp}` }));
+    }
+    cardBox.appendChild(head);
+
+    if (wx && typeof wx === "object") {
+      const grid = el("div", { className: "env-wx-grid" });
+
+      const addMetric = (label, value, sub) => {
+        const tile = el(
+          "div",
+          { className: "env-wx-metric" },
+          el("span", { className: "env-wx-label", textContent: label }),
+          el("span", { className: "env-wx-value", textContent: value })
+        );
+        if (sub) {
+          tile.appendChild(el("span", { className: "env-wx-sub", textContent: sub }));
+        }
+        grid.appendChild(tile);
+      };
+
+      const hasTempC = wx.temp_c !== undefined && wx.temp_c !== null && Number.isFinite(Number(wx.temp_c));
+      const hasTempF = wx.temp_f !== undefined && wx.temp_f !== null && Number.isFinite(Number(wx.temp_f));
+      if (hasTempC || hasTempF) {
+        const tempC = hasTempC ? Number(wx.temp_c) : ((Number(wx.temp_f) - 32) * 5) / 9;
+        const tempF = hasTempF ? Number(wx.temp_f) : (Number(wx.temp_c) * 9) / 5 + 32;
+        addMetric("Temp", `${tempC.toFixed(1)}\u00b0C / ${Math.round(tempF)}\u00b0F`, null);
+      }
+
+      const hasDir = wx.wind_dir_deg !== undefined && wx.wind_dir_deg !== null && Number.isFinite(Number(wx.wind_dir_deg));
+      const hasSpd = wx.wind_speed_mph !== undefined && wx.wind_speed_mph !== null && Number.isFinite(Number(wx.wind_speed_mph));
+      const hasGust = wx.wind_gust_mph !== undefined && wx.wind_gust_mph !== null && Number.isFinite(Number(wx.wind_gust_mph));
+      if (hasDir || hasSpd || hasGust) {
+        const dirPart = hasDir
+          ? `${Math.round(Number(wx.wind_dir_deg))}\u00b0 ${bearingToCompass(Number(wx.wind_dir_deg))}`
+          : "---";
+        const spdPart = hasSpd ? `${Math.round(Number(wx.wind_speed_mph))} mph` : "-- mph";
+        const gustSub = hasGust ? `Gust ${Math.round(Number(wx.wind_gust_mph))} mph` : null;
+        addMetric("Wind", `${dirPart} / ${spdPart}`, gustSub);
+      }
+
+      if (wx.humidity_pct !== undefined && wx.humidity_pct !== null && Number.isFinite(Number(wx.humidity_pct))) {
+        addMetric("Humidity", `${Math.round(Number(wx.humidity_pct))}%`, null);
+      }
+
+      if (wx.pressure_hpa !== undefined && wx.pressure_hpa !== null && Number.isFinite(Number(wx.pressure_hpa))) {
+        addMetric("Pressure", `${Number(wx.pressure_hpa).toFixed(1)} hPa`, null);
+      }
+
+      const rainParts = [];
+      if (wx.rain_1h_in !== undefined && wx.rain_1h_in !== null && Number.isFinite(Number(wx.rain_1h_in))) {
+        rainParts.push(`1h ${Number(wx.rain_1h_in).toFixed(2)}in`);
+      }
+      if (wx.rain_24h_in !== undefined && wx.rain_24h_in !== null && Number.isFinite(Number(wx.rain_24h_in))) {
+        rainParts.push(`24h ${Number(wx.rain_24h_in).toFixed(2)}in`);
+      }
+      if (wx.rain_midnight_in !== undefined && wx.rain_midnight_in !== null && Number.isFinite(Number(wx.rain_midnight_in))) {
+        rainParts.push(`Mid ${Number(wx.rain_midnight_in).toFixed(2)}in`);
+      }
+      if (rainParts.length) {
+        addMetric("Rain", rainParts[0], rainParts.slice(1).join(" · ") || null);
+      }
+
+      if (grid.childNodes.length) {
+        cardBox.appendChild(grid);
+      }
+    }
+
+    if (env.text) {
+      cardBox.appendChild(el("div", { className: "env-wx-raw", textContent: env.text }));
+    }
+    return cardBox;
+  }
+
   function renderEnvelopeCard(env) {
     const dir = String(env.direction || "rx").toLowerCase();
     const status = String(env.status || "rx").toLowerCase();
+    const kind = String(env.kind || "text").toLowerCase();
     const contact = env.contact_id ? state.contactsById.get(env.contact_id) : null;
     const senderLabel =
       dir === "rx" && contact
@@ -1482,7 +1581,7 @@
         : env.recipient || "broadcast";
 
     const card = el("article", {
-      className: `env-card ${dir} ${status}`,
+      className: `env-card ${dir} ${status}${kind === "telemetry" ? " telemetry" : ""}`,
       dataset: { envId: env.id },
     });
 
@@ -1505,9 +1604,17 @@
       )
     );
 
-    const kind = String(env.kind || "text").toLowerCase();
+    const rf = env.rf_meta || {};
+    const wxData =
+      rf && rf.wx && typeof rf.wx === "object"
+        ? rf.wx
+        : kind === "telemetry" && env.raw_meta && env.raw_meta.wx && typeof env.raw_meta.wx === "object"
+          ? env.raw_meta.wx
+          : null;
 
-    if (kind === "voice") {
+    if (kind === "telemetry" || wxData) {
+      card.appendChild(buildWxCard(wxData, env));
+    } else if (kind === "voice") {
       if (env.artifact_id) {
         const inlineUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}?inline=1`;
         const dlUrl = `/api/artifacts/${encodeURIComponent(env.artifact_id)}`;
@@ -1633,7 +1740,6 @@
 
     // RF metadata & Forward button
     const metaRow = el("div", { className: "env-meta-row" });
-    const rf = env.rf_meta || {};
     if (rf.snr_db !== undefined && rf.snr_db !== null) {
       metaRow.appendChild(el("span", { textContent: `SNR ${rf.snr_db} dB` }));
     }
@@ -2255,6 +2361,389 @@
       setComposerFeedback("Recording microphone...", false);
     } catch (err) {
       setComposerFeedback(`Mic error: ${err.message}`, true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live FastBW Slow-Scan Video Streamer (64x48 grayscale, 3 frames/batch)
+  // ---------------------------------------------------------------------------
+  function sleepAbortable(ms, signal) {
+    return new Promise((resolve) => {
+      if (signal && signal.aborted) {
+        resolve(false);
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  function updateVideoUi(active, statusText) {
+    const startBtn = $("compVideoStartBtn");
+    const stopBtn = $("compVideoStopBtn");
+    const statusEl = $("compVideoStatus");
+    if (startBtn) startBtn.disabled = Boolean(active);
+    if (stopBtn) stopBtn.disabled = !active;
+    if (statusEl && statusText !== undefined) {
+      statusEl.textContent = statusText;
+    }
+  }
+
+  function toGrayscaleCanvas(ctx, w, h) {
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const y = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+      data[i] = y;
+      data[i + 1] = y;
+      data[i + 2] = y;
+      data[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function drawFastbwTestPattern(ctx, w, h, frameIdx, label) {
+    ctx.fillStyle = "#121212";
+    ctx.fillRect(0, 0, w, h);
+
+    for (let step = 0; step < 8; step++) {
+      const lum = Math.round(32 + (step * 223) / 7);
+      ctx.fillStyle = `rgb(${lum},${lum},${lum})`;
+      ctx.fillRect(Math.floor((step * w) / 8), 2, Math.ceil(w / 8), 4);
+    }
+
+    const barW = 8;
+    const maxX = w - barW;
+    const phase = frameIdx % 12;
+    const pos = phase <= 6 ? phase / 6 : (12 - phase) / 6;
+    const barX = Math.round(pos * maxX);
+    for (let tail = 4; tail >= 1; tail--) {
+      const tx = barX - tail;
+      if (tx >= 0) {
+        const lum = 48 + (5 - tail) * 32;
+        ctx.fillStyle = `rgb(${lum},${lum},${lum})`;
+        ctx.fillRect(tx, 7, 1, 27);
+      }
+    }
+    ctx.fillStyle = "#fafafa";
+    ctx.fillRect(barX, 7, barW, 27);
+
+    const tag = `F${(frameIdx % 99) + 1}`;
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(19, 13, 26, 15);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tag, w / 2, 21);
+
+    ctx.fillStyle = "#d0d0d0";
+    ctx.font = "8px monospace";
+    ctx.fillText(String(label || "HOWLINK").toUpperCase().slice(0, 10), w / 2, 41);
+  }
+
+  function canvasToPngBase64(canvas) {
+    const dataUrl = canvas.toDataURL("image/png");
+    const comma = dataUrl.indexOf(",");
+    return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  }
+
+  function releaseFastbwCamera() {
+    if (fastbwStream) {
+      for (const tr of fastbwStream.getTracks()) {
+        try {
+          tr.stop();
+        } catch (_err) {
+          // Ignore track stop errors.
+        }
+      }
+      fastbwStream = null;
+    }
+    if (fastbwVideoEl) {
+      fastbwVideoEl.srcObject = null;
+      fastbwVideoEl = null;
+    }
+  }
+
+  function stopFastbwVideo(reason) {
+    fastbwStreaming = false;
+    if (fastbwAbort) {
+      fastbwAbort.abort();
+      fastbwAbort = null;
+    }
+    releaseFastbwCamera();
+    const summary = reason || `Stopped (${fastbwBatchCount} batch${fastbwBatchCount === 1 ? "" : "es"}, ${fastbwFrameCount} frames sent)`;
+    updateVideoUi(false, summary);
+  }
+
+  async function startFastbwVideo() {
+    if (fastbwStreaming) return;
+    const link = getSelectedComposerLink();
+    if (!link) {
+      updateVideoUi(false, "No link selected.");
+      setComposerFeedback("Select an SSTV link before streaming FastBW video.", true);
+      return;
+    }
+    if (String(link.link_kind || "").toLowerCase() !== "sstv") {
+      const msg = `Selected link "${link.link_id}" is not an SSTV adapter.`;
+      updateVideoUi(false, msg);
+      setComposerFeedback(msg, true);
+      return;
+    }
+
+    const recipient = $("compRecipient").value.trim() || "CQ";
+    const W = 64;
+    const H = 48;
+    const offscreen = document.createElement("canvas");
+    offscreen.width = W;
+    offscreen.height = H;
+    const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+    if (!offCtx) {
+      updateVideoUi(false, "Canvas 2D context unavailable.");
+      return;
+    }
+
+    const preview = $("compImagePreview");
+    const previewCtx = preview ? preview.getContext("2d") : null;
+    if (preview) {
+      preview.width = W;
+      preview.height = H;
+    }
+
+    fastbwStreaming = true;
+    fastbwBatchCount = 0;
+    fastbwFrameCount = 0;
+    fastbwAbort = new AbortController();
+    const signal = fastbwAbort.signal;
+    updateVideoUi(true, "Initializing video source...");
+
+    let usingCamera = false;
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        if (!fastbwStreaming) {
+          for (const tr of stream.getTracks()) tr.stop();
+          return;
+        }
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        await video.play();
+        fastbwStream = stream;
+        fastbwVideoEl = video;
+        usingCamera = true;
+      } catch (_err) {
+        releaseFastbwCamera();
+        usingCamera = false;
+      }
+    }
+
+    if (!fastbwStreaming) {
+      releaseFastbwCamera();
+      return;
+    }
+
+    const sourceLabel = usingCamera ? "Camera" : "Test pattern";
+    const callLabel = (state.station && state.station.callsign) || "HOWLINK";
+    updateVideoUi(true, `${sourceLabel} active · capturing batch 1...`);
+    setComposerFeedback(`FastBW video started on ${link.link_id} (${sourceLabel}).`, false);
+
+    try {
+      while (fastbwStreaming && !signal.aborted) {
+        const framesB64 = [];
+        for (let i = 0; i < 3; i++) {
+          if (!fastbwStreaming || signal.aborted) break;
+          if (usingCamera && fastbwVideoEl && fastbwVideoEl.readyState >= 2) {
+            offCtx.drawImage(fastbwVideoEl, 0, 0, W, H);
+            toGrayscaleCanvas(offCtx, W, H);
+          } else {
+            drawFastbwTestPattern(offCtx, W, H, fastbwFrameCount + i, callLabel);
+          }
+          if (previewCtx) {
+            previewCtx.drawImage(offscreen, 0, 0, W, H);
+          }
+          framesB64.push(canvasToPngBase64(offscreen));
+          if (i < 2) {
+            const ok = await sleepAbortable(100, signal);
+            if (!ok) break;
+          }
+        }
+        if (!fastbwStreaming || signal.aborted || framesB64.length < 3) break;
+
+        updateVideoUi(
+          true,
+          `${sourceLabel} · sending batch ${fastbwBatchCount + 1} (3 frames) to ${link.link_id}...`
+        );
+        await apiFetch("/api/sstv/video", {
+          method: "POST",
+          signal,
+          json: {
+            link_id: link.link_id,
+            recipient,
+            frames_b64: framesB64,
+          },
+        });
+        fastbwBatchCount += 1;
+        fastbwFrameCount += framesB64.length;
+        updateVideoUi(
+          true,
+          `${sourceLabel} · sent batch ${fastbwBatchCount} (${fastbwFrameCount} frames)`
+        );
+        if (!fastbwStreaming || signal.aborted) break;
+        await sleepAbortable(150, signal);
+      }
+      if (fastbwStreaming) {
+        stopFastbwVideo();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      if (err instanceof AuthRequiredError) {
+        stopFastbwVideo("Stopped (authentication required)");
+        return;
+      }
+      const msg = err && err.message ? err.message : "Stream error";
+      stopFastbwVideo(`Error: ${msg}`);
+      setComposerFeedback(`FastBW video error: ${msg}`, true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tactical Quick Macros & ICS-213 General Message
+  // ---------------------------------------------------------------------------
+  async function sendQuickMacro(macroId, btn) {
+    const link = getSelectedComposerLink();
+    if (!link) {
+      setComposerFeedback("No link available for macro.", true);
+      return;
+    }
+    const contactId = $("compContact").value || null;
+    const recipient = $("compRecipient").value.trim();
+    if (btn) btn.disabled = true;
+    setComposerFeedback(`Sending macro ${macroId} via ${link.link_id}...`, false);
+    try {
+      const resp = await apiFetch("/api/emcomm/macro", {
+        method: "POST",
+        json: {
+          link_id: link.link_id,
+          macro_id: macroId,
+          contact_id: contactId,
+          recipient,
+        },
+      });
+      if (resp && resp.envelope) {
+        upsertEnvelope(resp.envelope);
+        renderTimeline({ forceBottom: true });
+      } else {
+        await loadState();
+      }
+      const sentText = resp && resp.text ? `: ${resp.text}` : ".";
+      setComposerFeedback(`Macro sent via ${link.link_id}${sentText}`, false);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        setComposerFeedback(`Macro failed: ${err.message}`, true);
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openIcs213Modal() {
+    const link = getSelectedComposerLink();
+    const summary = $("ics213TargetSummary");
+    clearNode(summary);
+    if (link) {
+      const fmt = String(link.link_kind || "").toLowerCase() === "fldigi" ? "FLMSG (WRAP)" : "Compact text";
+      const recip = $("compRecipient").value.trim() || "broadcast";
+      summary.appendChild(
+        el("div", {
+          textContent: `Target: ${link.link_id} (${link.link_kind}) · Recipient: ${recip} · Format: ${fmt}`,
+        })
+      );
+    } else {
+      summary.appendChild(el("div", { textContent: "No link selected." }));
+    }
+
+    const fromInput = $("icsFromName");
+    if (!fromInput.value.trim()) {
+      const st = state.station || {};
+      const call = st.callsign || "N0CALL";
+      const ssid = Number(st.ssid || 0);
+      fromInput.value = ssid > 0 ? `${call}-${ssid}` : call;
+    }
+
+    $("ics213Error").hidden = true;
+    $("ics213Error").textContent = "";
+    $("ics213Dialog").showModal();
+  }
+
+  async function submitIcs213Form(ev) {
+    ev.preventDefault();
+    const errEl = $("ics213Error");
+    errEl.hidden = true;
+    errEl.textContent = "";
+
+    const link = getSelectedComposerLink();
+    if (!link) {
+      errEl.textContent = "No target link selected.";
+      errEl.hidden = false;
+      return;
+    }
+
+    const payload = {
+      link_id: link.link_id,
+      contact_id: $("compContact").value || null,
+      recipient: $("compRecipient").value.trim(),
+      incident_name: $("icsIncidentName").value.trim(),
+      to_name: $("icsToName").value.trim(),
+      to_position: $("icsToPosition").value.trim(),
+      from_name: $("icsFromName").value.trim(),
+      from_position: $("icsFromPosition").value.trim(),
+      subject: $("icsSubject").value.trim(),
+      message: $("icsMessage").value.trim(),
+    };
+
+    if (!payload.incident_name || !payload.to_name || !payload.from_name || !payload.subject || !payload.message) {
+      errEl.textContent = "Incident Name, To Name, From Name, Subject, and Message are required.";
+      errEl.hidden = false;
+      return;
+    }
+
+    const submitBtn = $("ics213SubmitBtn");
+    submitBtn.disabled = true;
+    try {
+      const resp = await apiFetch("/api/emcomm/ics213", {
+        method: "POST",
+        json: payload,
+      });
+      if (resp && resp.envelope) {
+        upsertEnvelope(resp.envelope);
+        renderTimeline({ forceBottom: true });
+      } else {
+        await loadState();
+      }
+      const fmt = (resp && resp.format) || "compact";
+      $("ics213Form").reset();
+      $("ics213Dialog").close();
+      setComposerFeedback(`ICS-213 transmitted via ${link.link_id} (${fmt}).`, false);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        errEl.textContent = err.message || "ICS-213 transmit failed.";
+        errEl.hidden = false;
+      }
+    } finally {
+      submitBtn.disabled = false;
     }
   }
 
@@ -3145,6 +3634,26 @@
     });
 
     $("compSendBtn").addEventListener("click", sendComposerMessage);
+
+    // Tactical quick macros & ICS-213 modal
+    $("macroBar").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-macro]");
+      if (!btn || btn.disabled) return;
+      sendQuickMacro(btn.dataset.macro, btn);
+    });
+    $("ics213OpenBtn").addEventListener("click", openIcs213Modal);
+    $("ics213CloseBtn").addEventListener("click", () => $("ics213Dialog").close());
+    $("ics213CancelBtn").addEventListener("click", () => $("ics213Dialog").close());
+    $("ics213Form").addEventListener("submit", submitIcs213Form);
+
+    // Live FastBW slow-scan video controls
+    $("compVideoStartBtn").addEventListener("click", startFastbwVideo);
+    $("compVideoStopBtn").addEventListener("click", () => stopFastbwVideo());
+    window.addEventListener("beforeunload", () => {
+      if (fastbwStreaming) {
+        stopFastbwVideo("Stopped");
+      }
+    });
 
     // Forward dialog
     $("fwdCloseBtn").addEventListener("click", () => $("forwardDialog").close());
