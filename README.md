@@ -1,111 +1,156 @@
 # HOWLINK
 
-HOWLINK is a unified amateur radio and off-grid communications workbench. It coordinates multiple radio and mesh transports behind a shared contact book, SQLite message store, Server-Sent Events stream, and browser UI.
+HOWLINK is an offline radio and mesh workbench. It connects [`crowcall`](https://github.com/RasaKh/crowcall), Reticulum/LXMF, Meshtastic, `fldigi`, JS8Call, APRS over KISS/Direwolf, analog SSTV (`robot8bw`, `fastbw`, `robot36`), and custom external scripts behind a single contact book, SQLite message log, transceiver arbiter, and browser console.
 
-## Relationship to `crowcall`
+`crowcall` is a standalone store-and-forward voice, text, and file messenger for analog radios; HOWLINK wraps it as one link adapter alongside other amateur and ISM transports.
 
-[`crowcall`](https://github.com/RasaKh/crowcall) is a single-protocol store-and-forward messenger for analog radios built around Codec2 speech and `aicodix`/FreeDV audio modems or KISS TNCs. HOWLINK wraps `crowcall` as one adapter among eight (`crowcall`, `lxmf`, `meshtastic`, `fldigi`, `js8call`, `aprs`, `sstv`, and `pipe`) and provides the cross-link layer around it:
+---
 
-- An orchestration bus (`EventBus` + `HowlinkCore`) that normalizes inbound and outbound traffic into a single `Envelope` timeline with unified contacts and cross-link forwarding.
-- A radio resource arbiter (`RadioManager` + `RadioArbiter`) that serializes CAT/PTT control, TX priority leases, timeout timers (TOT), and shared audio fan-out when multiple modems share one transceiver.
-- A policy planner (`ForwardPlanner` + `RelayEngine`) that enforces UTF-8 byte limits, attachment size limits, hop/loop tags, and amateur radio Part-97 encryption restrictions across links.
+## Quick start
 
-## Quick Start
-
-Install dependencies with [`uv`](https://docs.astral.sh/uv/):
+Clone the repository and install the core dependencies (`flask` and `numpy`) with [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv sync --extra dev
+git clone https://github.com/RasaKh/howlink.git
+cd howlink
+uv sync
 ```
 
-Optional extras in `pyproject.toml` add hardware and protocol dependencies (`--extra image`, `--extra audio`, `--extra reticulum`, `--extra meshtastic`, or `--all-extras`).
-
-Start the self-contained sandbox without radio hardware or external daemons:
+Run the self-contained sandbox to try the console without radio hardware or external daemons:
 
 ```bash
 uv run howlink --sandbox
 ```
 
-Open `http://127.0.0.1:8080`. The sandbox boots all 8 simulated links (`crowcall0`, `lxmf0`, `meshtastic0`, `fldigi0`, `js80`, `aprs0`, `sstv0`, `pipe0`), 5 rig profiles (`2m_crowcall`, `2m_aprs`, `40m_psk31`, `40m_js8`, `20m_sstv`), seeded contacts (`Alice` and `Bob`), RF channel impairment controls (SNR, QSB fading, drop rate, delay), and synthetic RX triggers.
+Open `http://127.0.0.1:8080`. The sandbox starts 8 simulated links, 5 radio presets, two sample contacts (`Alice` and `Bob`), channel impairment sliders (SNR, QSB fading, packet drop, delay), and buttons in the sandbox drawer to inject synthetic incoming messages and SSTV frames.
 
-CLI entry points (`howlink/cli.py`):
+To run against real configuration and hardware, copy `deploy/howlink.toml.example` and pass it with `--config`:
 
 ```bash
-uv run howlink adapters                    # list built-in, entry-point, and plugin adapters
-uv run howlink --config /etc/howlink/howlink.toml
-uv run howlink --host 0.0.0.0 --port 8080  # auto-generates a 128-bit auth token if none is set
+cp deploy/howlink.toml.example howlink.toml
+uv run howlink --config howlink.toml
 ```
 
-## Architecture Overview
+Without `--sandbox` or `--config`, HOWLINK starts with default local settings (`N0CALL`, localhost web server, and no active links). Useful CLI options:
+
+- `uv run howlink adapters`: lists built-in, entry-point, and plugin adapters.
+- `uv run howlink --host 0.0.0.0 --port 8080`: binds to LAN interfaces; if `--auth-token` and `HOWLINK_AUTH_TOKEN` are unset, HOWLINK generates a 128-bit token at startup and prints it to `stderr` (pass `--allow-unauthenticated` to disable).
+
+Optional dependency extras in `pyproject.toml`:
+
+- `image` (`Pillow`): JPEG and WebP decoding for SSTV image uploads.
+- `audio` (`sounddevice`, `pyserial`): direct soundcard audio and serial RTS/DTR PTT.
+- `reticulum` (`rns`, `lxmf`): live Reticulum/LXMF mesh transport.
+- `meshtastic` (`meshtastic`): live USB serial or TCP Meshtastic nodes.
+- `dev` (`pytest`): test suite runner.
+- `all`: installs `image`, `audio`, `reticulum`, and `meshtastic` together.
+
+---
+
+## Web console
+
+The browser interface serves local static files and streams live updates over Server-Sent Events:
+
+- **Rig bus bar and RF waterfall:** switches active transceiver presets, tunes VFO frequency and mode via Hamlib `rigctld`, shows PTT and S-meter status, and scrolls a 64-bin `300–3000 Hz` audio waterfall with peak frequency and `dBFS` readouts.
+- **Capability-driven composer:** enables only the payload kinds, modem modes, and UTF-8 byte limits supported by the chosen link. When attaching an image, **Shrink for RF (~4 KB)** downscales it in the browser (up to `320×240`, WebP with JPEG fallback) to fit small digital bursts or fast SSTV frames.
+- **Live SSTV canvas and acoustic WAV tool:** paints `robot8bw`, `fastbw`, and `robot36` scanlines as audio arrives. For testing against external apps like Robot36 or QSSTV, `tools/sstv_wav.py` encodes and decodes `robot8bw`, `fastbw`, and `robot36` WAV files offline:
+
+```bash
+uv run python tools/sstv_wav.py --mode robot8bw --label "HOWLINK" --out /tmp/robot8.wav
+uv run python tools/sstv_wav.py --decode /tmp/robot8.wav --out-png /tmp/robot8.png
+```
+
+- **Tactical bearing and range radar:** plots heard stations that report coordinates by range in kilometers, compass bearing, and 6-character Maidenhead grid square.
+- **Themes:** switches between Dusk, Daylight, and Night Red.
+
+---
+
+## Adapters and plugins
+
+HOWLINK ships with 8 built-in adapters configured under `[links.<id>]` in `howlink.toml`:
+
+| Adapter (`kind`) | Transport / protocol | Notes |
+| --- | --- | --- |
+| `crowcall` | CrowCall HTTP/Socket.IO client or in-process `Station` | Voice, text, files, beacons, and delivery confirmations. |
+| `lxmf` | Reticulum/LXMF (`RNS` + `LXMF`) | 32-hex destination hashes, attachments, encrypted by default. |
+| `meshtastic` | Meshtastic `serial` or `tcp` | Channels `0..7`, 200-byte UTF-8 splitting, GPS positions, telemetry, ACKs. |
+| `fldigi` | `fldigi` XML-RPC (`PSK31`, `MFSK32`, `OLIVIA-8-500`, `RTTY`, `CW`, `MT63-2KL`) | Incremental RX polling, auto `^r`, `[WRAP]` and `<flmsg>` extraction. |
+| `js8call` | JS8Call TCP JSON API (`:2442`) | `SLOW`/`NORMAL`/`FAST`/`TURBO` modes, weak-signal spots, directed messages, `@HB`. |
+| `aprs` | Direwolf/TNC TCP KISS (`:8001`) + AX.25 UI | Digipeater paths, 67-char messages, position beacons, ACK retries. |
+| `sstv` | 48 kHz `AudioHub` or direct `sounddevice` | `robot8bw` (160×120, ~8.9 s), `fastbw` (64×48 continuous, ~1.18 s/frame), `robot36` (320×240, ~36.9 s). |
+| `pipe` | Subprocess `stdin`/`stdout` JSON lines | Wraps any external script or custom modem binary. |
+
+The sandbox uses in-memory simulators and loopback servers (`SimCrowcallBus`, `SimReticulumBus`, `SimMeshtasticBus`, `MockFldigiServer`, `MockJS8CallServer`, `KissReflector`) so every link can be exercised without hardware.
+
+Custom adapters can be registered via the `howlink.adapters` Python entry-point group, loaded with `--plugin-module pkg.mod:ClassName` by subclassing `LinkAdapter`, or run as an external `pipe` script exchanging newline-delimited JSON objects (`hello`, `tx`, `rx`, `receipt`, `peer`, `shutdown`).
+
+---
+
+## Shared radio hardware and Raspberry Pi
+
+Adapters declare one of three ownership modes when attached to a transceiver (`rig0` in `howlink.toml`):
+
+- `independent` (`lxmf`, `meshtastic`, `pipe`): runs concurrently on its own USB dongle or network socket.
+- `audio_hub` (`sstv`, or in-process audio adapters): shares a 48 kHz audio stream while `RadioArbiter` serializes TX leases and timeout timers.
+- `exclusive_rig` (`crowcall` soundcard, `fldigi`, `js8call`, `aprs`/Direwolf): parks any active rig owner before opening the radio interface.
+
+To share serial CAT and PTT across external daemons on one transceiver, run Hamlib `rigctld` (for example on `127.0.0.1:4532`) and set `cat_backend = "rigctld"` and `ptt_mode = "rigctld"` under `[rigs.rig0]`. Direct serial RTS/DTR PTT (`cat_backend = "serial"`) is also supported when `rigctld` is not used. On headless Raspberry Pi systems, point `audio_in` and `audio_out` at direct ALSA devices (`plughw:CARD=...,DEV=0`) and add the service user to the `audio` and `dialout` groups.
+
+Deployment templates live in `deploy/`:
+
+- `deploy/howlink.toml.example`: annotated station, `rigctld`/ALSA, preset, link, and relay configuration.
+- `deploy/howlink.service`: `systemd` service unit for headless operation.
+- `deploy/README.md`: Raspberry Pi setup guide for `rigctld`, ALSA, and `systemd`.
+
+---
+
+## Forwarding and security
+
+HOWLINK normalizes inbound and outbound messages into `Envelope` records and links one person's endpoints (`crowcall:ALICE`, `meshtastic:!a1b2c3d4`, `aprs:W1AW-7`) under a single contact.
+
+- **Manual forwarding and automated relays:** Operators can forward any message to another link from the UI, or enable declarative `[relay]` rules in `howlink.toml`. Forwarding checks target kind and UTF-8 byte limits first and tags relayed text with `[hl:<origin8>:<hop>]` (where `<origin8>` is a short hash of the source message and `<hop>` counts relays up to `max_hops`) so loops are dropped without wasting rate-limit tokens.
+- **Amateur Part-97 guardrails:** Because US FCC Part 97 prohibits obscured or encrypted amateur transmissions, links configured with `regulatory_domain = "amateur_part97"` block raw encrypted payloads and keep `allow_encrypted_to_amateur = false` by default. Manually forwarding plaintext from an encrypted link onto an amateur link requires explicit confirmation in the Forward dialog.
+- **Network and daemon isolation:** The web server binds to `127.0.0.1:8080` by default, enforces Same-Origin and `X-Howlink-Request: 1` checks on mutating requests, sets strict CSP and `nosniff` headers, and serves stored uploads by opaque ID rather than filesystem path. External daemon hosts, ports, commands, and serial paths can only be configured via CLI flags or config files, never through the web UI.
+
+---
+
+## Architecture
 
 | Module | Responsibility |
 | --- | --- |
-| `howlink/models.py` | Dataclasses and enums (`Envelope`, `Contact`, `ContactEndpoint`, `Artifact`, `PeerInfo`, `AdapterCapabilities`, `RigProfile`, `RigState`, `RelayRule`, `RegulatoryDomain`), RFC 9562 UUIDv7 `new_id()`, address normalization, and thread-key computation. |
-| `howlink/store.py` | SQLite WAL persistence with FTS5 full-text message search (`Store`) and content-addressed file storage (`ArtifactStore`) with SHA-256 deduplication, filename sanitization, path-traversal checks, and size quotas. |
-| `howlink/bus.py` | Thread-safe in-process `EventBus` with monotonic sequence numbers, bounded subscriber queues, `system.resync_required` overflow signaling, and `Last-Event-ID` ring replay. |
-| `howlink/plugins.py` | `LinkAdapter` base contract, `AdapterContext`, and `AdapterRegistry` supporting lazy built-in adapters, `howlink.adapters` entry points, and `--plugin-module MOD:CLASS` plugins. |
-| `howlink/router.py` | `HowlinkCore` runtime wiring storage, event bus, adapters, radio manager, forward planner, and relay engine, plus `bus_event_to_sse()` and `HowlinkCore.from_config()`. |
-| `howlink/relay.py` | `ForwardPlanner` and six-stage `RelayEngine` enforcing hop limits (`MAX_RELAY_HOPS_LIMIT = 3`), `[hl:<origin8>:<hop>]` loop tags, UTF-8 truncation, token-bucket rate limiting, and Part-97 rules. |
-| `howlink/radio.py` | `RadioManager`, `RadioGroup`, `RadioArbiter` (priority TX leases, TOT watchdog, cooldown, beacon suppression), `AudioHub` (48 kHz mono float32 fan-out), and `SimAudioChannel`. |
-| `howlink/rigctl.py` | `RigControl` base class, `RigctldClient` (Hamlib TCP client with reconnect and emergency 3x `T 0` unkey), `SerialPttControl` (RTS/DTR), and `MockRigControl`. |
-| `howlink/sstv_dsp.py` | Pure-NumPy SSTV modulator/demodulator and PNG codec implementing `robot8bw` (VIS `0x02`, 160x120), `fastbw` (no VIS, 64x48 continuous grayscale), and `robot36` (VIS `0x08`, 320x240 color). |
-| `howlink/web.py` | Flask REST API, SSE stream (`/api/events`), magic-byte guarded artifact downloads (`/api/artifacts/<id>`), CSRF/auth/CSP middleware, and static UI (`howlink/static/`). |
+| `howlink/cli.py` | CLI entrypoint (`serve`, `adapters`), config loading, and signal handling. |
+| `howlink/config.py` | TOML/JSON configuration dataclasses and CLI override validation. |
+| `howlink/models.py` | `Envelope`, `Contact`, `ContactEndpoint`, `Artifact`, `PeerInfo`, `AdapterCapabilities`, `RigProfile`, `RigState`, `RelayRule`, UUIDv7 `new_id()`, and address normalization. |
+| `howlink/store.py` | SQLite WAL + FTS5 persistence (`Store`) and content-addressed `ArtifactStore` with size quotas. |
+| `howlink/bus.py` | Thread-safe `EventBus` with monotonic sequence numbers, bounded SSE queues, and `Last-Event-ID` replay. |
+| `howlink/plugins.py` | `LinkAdapter` base class, `AdapterContext`, and `AdapterRegistry`. |
+| `howlink/router.py` | `HowlinkCore` wiring storage, event bus, adapters, radio manager, forward planner, and relay engine. |
+| `howlink/relay.py` | `ForwardPlanner` and `RelayEngine` enforcing hop limits, loop tags, truncation, rate limits, and Part-97 rules. |
+| `howlink/radio.py` | `RadioManager`, `RadioGroup`, `RadioArbiter` (priority TX leases and TOT watchdog), `AudioHub` (48 kHz fan-out + 64-bin FFT), and `SimAudioChannel`. |
+| `howlink/rigctl.py` | `RigControl` base class, `RigctldClient` (Hamlib TCP client), `SerialPttRigControl`, and `MockRigControl`. |
+| `howlink/sstv_dsp.py` | Pure-NumPy SSTV modulator/demodulator and stdlib PNG codec (`robot8bw`, `fastbw`, `robot36`). |
+| `howlink/web.py` | Flask REST API, `/api/events` SSE stream, artifact download handler, and auth/CSRF middleware. |
+| `tools/sstv_wav.py` | Standalone CLI to encode and decode SSTV WAV files. |
 
-## Adapters
+---
 
-HOWLINK ships with 8 built-in adapters registered under the `howlink.adapters` entry-point group:
+## Verification
 
-| Adapter (`kind`) | Module | Transport / Protocol | Notes |
-| --- | --- | --- | --- |
-| `crowcall` | `howlink/adapters/crowcall.py` | CrowCall HTTP/Engine.IO v4, `inproc`, or `SimCrowcallBus` | Text, voice, file, beacons, abort, and delivery receipts. |
-| `lxmf` | `howlink/adapters/reticulum.py` | Reticulum/LXMF (`RNS` + `LXMF` or `SimReticulumBus`) | 32-hex destination hashes, opportunistic/direct/propagated delivery, attachments; sets `encryption_active=True` by default. |
-| `meshtastic` | `howlink/adapters/meshtastic.py` | Meshtastic `serial`, `tcp`, or `SimMeshtasticBus` | Channels `0..7`, 200-byte UTF-8 boundary-safe `[i/N]` splitting, `POSITION_APP`, telemetry, `ROUTING_APP` ACK/NAK. |
-| `fldigi` | `howlink/adapters/fldigi.py` | `fldigi` XML-RPC (`PSK31`, `MFSK32`, `OLIVIA-8-500`, `RTTY`, `CW`, `MT63-2KL`) | Incremental RX buffer polling, auto `^r`, `[WRAP:beg]...[WRAP:end]` and `<flmsg>` extraction; includes `MockFldigiServer`. |
-| `js8call` | `howlink/adapters/js8call.py` | JS8Call newline-delimited TCP JSON API (`:2442`) | `SLOW`/`NORMAL`/`FAST`/`TURBO` modes, spots, directed TX/RX, `@HB` announce, `RIG.PTT` busy detection; includes `MockJS8CallServer`. |
-| `aprs` | `howlink/adapters/aprs.py` | TCP KISS (`:8001`) + AX.25 UI frames | Digipeater paths, 67-char message sanitization, position reports, ACK retry/dedup; includes `KissReflector`. |
-| `sstv` | `howlink/adapters/sstv.py` | `AudioHub` (6:1 48 kHz to 8 kHz FIR decimation) or `sounddevice` | `robot8bw`, `fastbw`, and `robot36` TX/RX with progressive `sstv_scanline` SSE events and PNG artifact output. |
-| `pipe` | `howlink/adapters/pipe.py` | JSON-lines over child process `stdin`/`stdout` | `shell=False`, `start_new_session=True`, 4 MiB line guard, bounded `stderr` tail, exponential-backoff restart. |
+Install the dev test runner (`pytest`):
 
-## Hardware Sharing and Raspberry Pi Deployment
+```bash
+uv sync --extra dev
+```
 
-When multiple adapters share one transceiver (`rig0`), `RadioManager` enforces a fixed lock order (`RadioGroup._switch_lock` -> `RadioArbiter._cond` -> `AudioHub._tx_lock` -> `RigControl._lock`) and three `AdapterOwnership` modes. Adapters marked `independent` (`lxmf`, `meshtastic`, `pipe`) do not contend for a radio; `exclusive_rig` adapters park any active adapter before activating; `audio_hub` adapters (`crowcall`, `fldigi`, `js8call`, `aprs`, `sstv`) share the 48 kHz `AudioHub` stream while `RadioArbiter` serializes TX leases. During `RadioManager.apply_preset`, HOWLINK checks busy/TX state, parks incompatible adapters, tunes frequency, mode, and passband via `RigControl`, and activates the target adapter with rollback on error.
-
-For serial CAT and PTT control, run Hamlib `rigctld` as the single owner of the radio serial device (such as `127.0.0.1:4532`) and set `cat_backend = "rigctld"` and `ptt_mode = "rigctld"` in `[rigs.rig0]` so programs do not contend for `/dev/serial/by-id/...`. On headless Raspberry Pi OS installations, PipeWire or PulseAudio runs inside a logged-in desktop user session and can hold USB soundcards busy; point `[rigs.rig0].audio_in` and `audio_out` at direct ALSA device names (`plughw:CARD=...,DEV=0`) and add the service user to the `audio` and `dialout` groups.
-
-Deployment files in `deploy/`:
-
-- `deploy/howlink.toml.example` provides sample station, `rigctld`/ALSA, preset, link, and relay configuration.
-- `deploy/howlink.service` defines a `systemd` unit running as `howlink` with `SupplementaryGroups=audio dialout`, `KillSignal=SIGTERM`, `TimeoutStopSec=10`, `MemoryHigh=300M`, and `MemoryMax=500M`.
-- `deploy/README.md` documents Raspberry Pi Bookworm package installation, `rigctld.service` setup, WirePlumber/ALSA rules, and `systemd` verification.
-
-## Security Model
-
-### Network Bind and Authentication
-
-HOWLINK binds to `127.0.0.1:8080` by default. Binding to a non-loopback address without `--auth-token` or `HOWLINK_AUTH_TOKEN` (and without `--allow-unauthenticated`) automatically generates a 128-bit token and prints it to `stderr`. `POST /api/auth/login` sets an `HttpOnly; SameSite=Strict` session cookie (`howlink_session`), and `Authorization: Bearer <token>` is accepted for API clients. Query-string `?token=` parameters are ignored.
-
-### CSRF and Content Security Policy
-
-Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) require `X-Howlink-Request: 1`, reject `Sec-Fetch-Site` values other than `same-origin` or `none`, and reject mismatched `Origin` or `Referer` headers with `403`. HTML responses carry `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
-
-`GET /api/artifacts/<id>` sends `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. Passing `?inline=1` serves inline only when magic bytes verify PNG or WAV; HTML and arbitrary payloads still receive `Content-Disposition: attachment` and `application/octet-stream`.
-
-### Sandbox and Part-97 Guardrails
-
-`/api/sandbox/simulate` and `/api/sandbox/impair` return `403` unless the server started with `--sandbox`. Runtime API requests reject external daemon and hardware override fields (`daemon_url`, `daemon_host`, `daemon_port`, `daemon_command`, `rigctld_host`, `rigctld_port`, `serial_port`) and `allow_encrypted_to_amateur` (`400`). Those fields are only accepted in configuration files and CLI flags.
-
-Raw encrypted payloads are hard-blocked on `amateur_part97` links. Forwarding plaintext that originated on an `encryption_active` link onto an amateur Part-97 link returns `409` unless `confirm_declassify_to_amateur=True` is explicitly provided.
-
-## Running Tests
-
-Run the full test suite:
+Run the test suite (runs offline using the built-in simulators, and includes a cross-process bridge test if `/home/ubuntu/Portfolio/crowcall` is present):
 
 ```bash
 uv run pytest -v
 ```
 
-Run syntax and lint checks:
+Run Python bytecode compilation (`make lint`) and JS syntax checks (requires `node`):
 
 ```bash
 make lint
+node --check howlink/static/app.js
 ```
